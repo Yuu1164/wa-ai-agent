@@ -658,13 +658,15 @@ async function handleStickerCommand(
       return { sent: false, hasSound: false };
     }
 
-    // Konversi menjadi stiker WebP 512x512 (+ audio Ogg Opus hingga 30 detik jika stiker bersuara)
+    // Konversi menjadi stiker WebP (+ audio Ogg Opus hingga 30 detik jika stiker bersuara)
     const {
       stickerBuffer,
       soundBuffer,
       isAnimated,
       durationSeconds: visualSec,
       audioDurationSeconds: audioSec,
+      width: stickerWidth,
+      fps: stickerFps,
     } = await createWhatsAppSticker(mediaBuffer, {
       isAnimated: mediaInfo.isAnimated,
       inputExt: mediaInfo.inputExt,
@@ -681,8 +683,9 @@ async function handleStickerCommand(
     };
 
     await sock.sendMessage(chatJid, stickerPayload, { quoted: msg });
+    const qualityTag = isAnimated && stickerWidth ? `${stickerWidth}px@${stickerFps}fps` : 'static';
     console.log(
-      `[STICKER] Terkirim | visual=${visualSec}s | audio=${audioSec}s | webp=${stickerBuffer.length}B | sound=${soundBuffer ? soundBuffer.length : 0}B`
+      `[STICKER] Terkirim | visual=${visualSec}s | audio=${audioSec}s | ${qualityTag} | webp=${stickerBuffer.length}B | sound=${soundBuffer ? soundBuffer.length : 0}B`
     );
 
     if (explicitSoundRequest && !soundBuffer) {

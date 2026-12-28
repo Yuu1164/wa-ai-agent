@@ -10,27 +10,54 @@ import Webp from 'node-webpmux';
 const STICKER_PACK_NAME = process.env.STICKER_PACK_NAME || 'Inventory Random';
 const STICKER_AUTHOR = process.env.STICKER_AUTHOR || 'BotPromeks';
 
-// Batas aman ukuran stiker animasi WhatsApp (500 KB) dan audio stiker (di bawah batas 1 MB Baileys)
-const MAX_ANIMATED_WEBP_BYTES = 500 * 1024;
+// Batas aman ukuran stiker animasi WhatsApp (default 950 KB, masih di bawah batas 1 MB WhatsApp/Baileys)
+const MAX_ANIMATED_WEBP_KB = Math.min(1000, Math.max(300, Number(process.env.MAX_STICKER_WEBP_KB) || 950));
+const MAX_ANIMATED_WEBP_BYTES = MAX_ANIMATED_WEBP_KB * 1024;
 const MAX_STICKER_SOUND_BYTES = 950 * 1024;
 const MAX_STICKER_SECONDS = 30;
 const DEFAULT_ANIMATED_SECONDS = MAX_STICKER_SECONDS;
 const MIN_ANIMATED_SECONDS = 1;
 
 /**
- * Memilih resolusi, FPS, dan kualitas WebP animasi yang ramah CPU/RAM agar muat <= 500 KB tanpa memotong durasi.
+ * Mengembalikan daftar bertingkat preset resolusi, FPS, dan kompresi WebP animasi (paling tajam terlebih dahulu).
  */
-function getAnimatedWebpPreset(durationSec) {
-  if (durationSec <= 6) return { size: 384, fps: 10, quality: 45 };
-  if (durationSec <= 10) return { size: 320, fps: 8, quality: 35 };
-  if (durationSec <= 20) return { size: 256, fps: 6, quality: 28 };
-  return { size: 240, fps: 5, quality: 22 };
+function getAnimatedWebpLadder(durationSec) {
+  if (durationSec <= 6) {
+    return [
+      { size: 512, fps: 15, quality: 75, compressionLevel: 3 },
+      { size: 512, fps: 15, quality: 55, compressionLevel: 3 },
+      { size: 384, fps: 12, quality: 45, compressionLevel: 3 },
+    ];
+  }
+  if (durationSec <= 12) {
+    return [
+      { size: 512, fps: 15, quality: 65, compressionLevel: 2 },
+      { size: 384, fps: 12, quality: 50, compressionLevel: 3 },
+      { size: 320, fps: 10, quality: 40, compressionLevel: 3 },
+    ];
+  }
+  if (durationSec <= 20) {
+    return [
+      { size: 384, fps: 12, quality: 55, compressionLevel: 2 },
+      { size: 320, fps: 10, quality: 45, compressionLevel: 3 },
+      { size: 288, fps: 10, quality: 35, compressionLevel: 3 },
+    ];
+  }
+  return [
+    { size: 384, fps: 12, quality: 50, compressionLevel: 2 },
+    { size: 320, fps: 10, quality: 38, compressionLevel: 3 },
+    { size: 256, fps: 8, quality: 30, compressionLevel: 3 },
+  ];
 }
 
 /**
- * Menjalankan encoding animasi WebP 1-thread dengan preset tertentu.
+ * Menjalankan encoding animasi WebP 1-thread menggunakan libwebp_anim (mendukung kompresi antar-frame).
  */
-async function encodeAnimatedWebp(inputPath, outputPath, { seekArgs, durationSec, size, fps, quality }) {
+async function encodeAnimatedWebp(
+  inputPath,
+  outputPath,
+  { seekArgs, durationSec, size, fps, quality, compressionLevel = 2 }
+) {
   await runFfmpeg([
     '-nostdin',
     '-y',
@@ -39,15 +66,13 @@ async function encodeAnimatedWebp(inputPath, outputPath, { seekArgs, durationSec
     ...seekArgs,
     '-i', inputPath,
     '-t', String(durationSec),
-    '-sws_flags', 'fast_bilinear',
-    '-vcodec', 'libwebp',
-    '-vf', `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,format=rgba,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
+    '-c:v', 'libwebp_anim',
+    '-vf', `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva420p,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
     '-loop', '0',
-    '-preset', 'default',
-    '-compression_level', '0',
+    '-compression_level', String(compressionLevel),
+    '-quality', String(quality),
     '-an',
     '-fps_mode', 'vfr',
-    '-q:v', String(quality),
     outputPath,
   ]);
 }
@@ -64,7 +89,7 @@ function runFfmpeg(args) {
     execFile(
       ffmpegPath,
       args,
-      { timeout: 120000, maxBuffer: 10 * 1024 * 1024 },
+      { timeout: 180000, maxBuffer: 10 * 1024 * 1024 },
       (error, _stdout, stderr) => {
         if (error) {
           const detail =
@@ -216,7 +241,7 @@ async function extractStickerSound(inputPath, outputBasePath, durationSec, start
  * @param {number} options.startSeconds - Waktu mulai potongan video dalam detik (default 0)
  * @param {number|null} options.durationSeconds - Lama potongan dalam detik (1-30, default penuh sesuai video maks 30 detik; visual & audio selalu sinkron)
  * @param {number} options.videoDurationSeconds - Durasi total video asli dalam detik (opsional, agar video pendek memakai preset resolusi lebih jernih)
- * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean, startSeconds: number, durationSeconds: number, audioDurationSeconds: number }>}
+ * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean, startSeconds: number, durationSeconds: number, audioDurationSeconds: number, width: number, fps: number }>}
  */
 async function createWhatsAppSticker(
   mediaBuffer,
@@ -262,52 +287,33 @@ async function createWhatsAppSticker(
           ? Math.min(requestedTotalSec, remainingVideoSec)
           : requestedTotalSec;
 
-      // Pass 1: encode visual sesuai durasi penuh yang diminta dengan preset adaptif
-      const pass1 = getAnimatedWebpPreset(finalDurationSec);
-      await encodeAnimatedWebp(inputPath, outputPath, {
-        seekArgs,
-        durationSec: finalDurationSec,
-        ...pass1,
-      });
+      const ladder = getAnimatedWebpLadder(finalDurationSec);
+      let activePreset = ladder[0];
+      let webpBuffer = Buffer.alloc(0);
 
-      let webpBuffer = await fs.readFile(outputPath);
-
-      // Pass 2: jika > 500 KB, kompres lebih ketat dengan tetap mempertahankan durasi penuh yang sama
-      if (webpBuffer.length > MAX_ANIMATED_WEBP_BYTES) {
+      for (const preset of ladder) {
+        activePreset = preset;
         await encodeAnimatedWebp(inputPath, outputPath, {
           seekArgs,
           durationSec: finalDurationSec,
-          size: 192,
-          fps: 4,
-          quality: 15,
+          ...preset,
         });
         webpBuffer = await fs.readFile(outputPath);
+        if (webpBuffer.length <= MAX_ANIMATED_WEBP_BYTES) {
+          break;
+        }
       }
 
-      // Pass 2b: kompresi maksimal tanpa mengurangi durasi penuh agar klip ber-gerakan cepat tetap muat <= 500 KB
-      if (webpBuffer.length > MAX_ANIMATED_WEBP_BYTES) {
-        await encodeAnimatedWebp(inputPath, outputPath, {
-          seekArgs,
-          durationSec: finalDurationSec,
-          size: 160,
-          fps: 3,
-          quality: 10,
-        });
-        webpBuffer = await fs.readFile(outputPath);
-      }
-
-      // Pass 3 (upaya terakhir jika masih > 500 KB): pangkas durasi visual & audio bersama-sama agar tetap sinkron
+      // Upaya terakhir jika masih > batas aman: pangkas durasi visual & audio bersama-sama agar tetap sinkron
       if (webpBuffer.length > MAX_ANIMATED_WEBP_BYTES) {
         finalDurationSec = Math.max(
           5,
-          Math.floor(finalDurationSec * (MAX_ANIMATED_WEBP_BYTES / webpBuffer.length) * 0.85)
+          Math.floor(finalDurationSec * (MAX_ANIMATED_WEBP_BYTES / webpBuffer.length) * 0.88)
         );
         await encodeAnimatedWebp(inputPath, outputPath, {
           seekArgs,
           durationSec: finalDurationSec,
-          size: 160,
-          fps: 3,
-          quality: 10,
+          ...activePreset,
         });
         webpBuffer = await fs.readFile(outputPath);
       }
@@ -331,6 +337,8 @@ async function createWhatsAppSticker(
         startSeconds: safeStartSec,
         durationSeconds: finalDurationSec,
         audioDurationSeconds: soundBuffer ? finalDurationSec : 0,
+        width: activePreset.size,
+        fps: activePreset.fps,
       };
     } else {
       // Konversi PNG/JPG/WebP -> stiker statis 512x512 (1 frame, 1 thread, cepat & menjaga transparansi PNG)
@@ -342,10 +350,10 @@ async function createWhatsAppSticker(
         '-i', inputPath,
         '-frames:v', '1',
         '-vcodec', 'libwebp',
-        '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000',
+        '-vf', 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000',
         '-lossless', '0',
         '-compression_level', '3',
-        '-q:v', '75',
+        '-q:v', '80',
         '-an',
         outputPath,
       ]);
@@ -360,6 +368,8 @@ async function createWhatsAppSticker(
         startSeconds: 0,
         durationSeconds: 0,
         audioDurationSeconds: 0,
+        width: 512,
+        fps: 0,
       };
     }
   } finally {
