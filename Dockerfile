@@ -1,9 +1,9 @@
 # Menggunakan Node.js 22 LTS berbasis Debian Slim (ringan & kompatibel penuh dengan library crypto/TLS)
 FROM node:22-slim
 
-# Instal sertifikat SSL (wajib untuk koneksi aman ke TiDB Serverless) dan git (untuk dependensi Baileys)
+# Instal sertifikat SSL (TiDB), git (Baileys), serta utility ringan untuk konversi PDF/arsip
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+    && apt-get install -y --no-install-recommends ca-certificates git poppler-utils p7zip-full bzip2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Tentukan direktori kerja di dalam container

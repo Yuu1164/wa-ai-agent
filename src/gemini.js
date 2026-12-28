@@ -9,54 +9,76 @@ const SYSTEM_PROMPT = [
   'Gunakan bahasa Indonesia yang natural (atau ikuti bahasa yang dipakai pengguna).',
   'Jika berada di dalam grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang berbicara.',
   'Hindari format tabel Markdown yang lebar karena sulit dibaca di WhatsApp; gunakan poin singkat jika perlu.',
-  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15" atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
+  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15", "detik 1-29", atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
+  'Jika pengguna melampirkan atau me-reply file/media (dokumen, gambar, audio, video, spreadsheet, presentasi, arsip, data/kode, database, font, atau model 3D) dan meminta mengubah/konversi format file ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx", "kompres ke zip"), panggil tool convert_file (berbeda dengan create_sticker yang khusus membuat stiker WhatsApp).',
 ].join(' ');
 
-// Deklarasi tool Gemini untuk pembuatan stiker (hanya dikirim saat pesan memuat/me-reply media)
-const STICKER_TOOL_DECLARATION = {
-  functionDeclarations: [
-    {
-      name: 'create_sticker',
-      description:
-        'Mengubah gambar, GIF, atau video pendek yang dilampirkan atau di-reply pengguna menjadi stiker WhatsApp. Panggil fungsi ini HANYA jika pengguna meminta media tersebut dibuat menjadi stiker (stiker biasa maupun stiker bersuara).',
-      parameters: {
-        type: 'OBJECT',
-        properties: {
-          with_sound: {
-            type: 'BOOLEAN',
-            description:
-              'Isi true jika pengguna meminta stiker bersuara/pakai audio/ada suaranya, atau mengirim video dan minta dijadikan stiker tanpa melarang suara. Isi false jika pengguna meminta stiker tanpa suara/bisu/mute, atau jika medianya gambar/GIF.',
-          },
-          start_seconds: {
-            type: 'NUMBER',
-            description:
-              'Waktu mulai potongan video dalam detik (misal 15 untuk detik ke-15, 20 untuk 0:20, 75 untuk 1:15). Isi 0 jika pengguna tidak menyebut waktu mulai.',
-          },
-          duration_seconds: {
-            type: 'NUMBER',
-            description:
-              'Lama potongan stiker dalam detik (1 sampai 10, default 6). Jika pengguna menyebut rentang seperti "0:20 sampai 0:26", hitung selisihnya (6). Kosongkan atau isi 6 jika tidak disebutkan.',
-          },
-        },
-        required: ['with_sound'],
+// Deklarasi tool Gemini untuk pembuatan stiker & konversi file (hanya dikirim saat pesan memuat/me-reply media)
+const CREATE_STICKER_DECLARATION = {
+  name: 'create_sticker',
+  description:
+    'Mengubah gambar, GIF, atau video pendek yang dilampirkan atau di-reply pengguna menjadi stiker WhatsApp. Panggil fungsi ini HANYA jika pengguna meminta media tersebut dibuat menjadi stiker (stiker biasa maupun stiker bersuara).',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      with_sound: {
+        type: 'BOOLEAN',
+        description:
+          'Isi true jika pengguna meminta stiker bersuara/pakai audio/ada suaranya, atau mengirim video dan minta dijadikan stiker tanpa melarang suara. Isi false jika pengguna meminta stiker tanpa suara/bisu/mute, atau jika medianya gambar/GIF.',
+      },
+      start_seconds: {
+        type: 'NUMBER',
+        description:
+          'Waktu mulai potongan video dalam detik (misal 15 untuk detik ke-15, 20 untuk 0:20, 75 untuk 1:15). Isi 0 jika pengguna tidak menyebut waktu mulai.',
+      },
+      duration_seconds: {
+        type: 'NUMBER',
+        description:
+          'Lama potongan audio stiker dalam detik (1 sampai 30, default 6). Jika pengguna menyebut rentang seperti "detik 1-29" atau "0:20 sampai 0:26", hitung selisihnya (misal 28 atau 6) dan JANGAN potong ke 10 jika pengguna meminta 11-30 detik. Kosongkan atau isi 6 jika tidak disebutkan.',
       },
     },
-  ],
+    required: ['with_sound'],
+  },
+};
+
+const CONVERT_FILE_DECLARATION = {
+  name: 'convert_file',
+  description:
+    'Mengonversi file, dokumen, gambar, audio, video, arsip, spreadsheet, font, database, atau model 3D yang dilampirkan/di-reply pengguna ke format tujuan yang diminta sesuai kategori logisnya. Panggil fungsi ini HANYA jika pengguna meminta konversi format file (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx", "kompres ke zip").',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      target_format: {
+        type: 'STRING',
+        description:
+          'Ekstensi format tujuan tanpa titik awal (contoh: "pdf", "docx", "txt", "mp3", "wav", "mp4", "png", "jpg", "ico", "xlsx", "csv", "json", "yaml", "zip", "tar.gz", "woff2", "stl", "sql").',
+      },
+    },
+    required: ['target_format'],
+  },
 };
 
 /**
- * Menyusun label konteks media ringkas agar AI tahu jenis media yang sedang dilampirkan/di-reply.
+ * Menyusun label konteks media ringkas agar AI tahu jenis media/file yang sedang dilampirkan/di-reply.
  */
 function formatMediaContextTag(mediaContext) {
   if (!mediaContext) return '';
-  const mediaNoun =
-    mediaContext.kind === 'video'
-      ? mediaContext.seconds > 0
-        ? `video ${mediaContext.seconds} detik`
-        : 'video'
-      : mediaContext.kind === 'gif'
-      ? 'GIF'
-      : 'gambar';
+  let mediaNoun;
+  if (mediaContext.kind === 'video') {
+    mediaNoun = mediaContext.seconds > 0 ? `video ${mediaContext.seconds} detik` : 'video';
+  } else if (mediaContext.kind === 'audio') {
+    mediaNoun = mediaContext.seconds > 0 ? `audio ${mediaContext.seconds} detik` : 'audio';
+  } else if (mediaContext.kind === 'gif') {
+    mediaNoun = 'GIF';
+  } else if (mediaContext.kind === 'sticker') {
+    mediaNoun = 'stiker WebP';
+  } else if (mediaContext.kind === 'document') {
+    const nameHint = mediaContext.fileName ? ` "${mediaContext.fileName}"` : '';
+    const extHint = mediaContext.ext ? ` (.${mediaContext.ext})` : '';
+    mediaNoun = `dokumen/file${nameHint}${extHint}`;
+  } else {
+    mediaNoun = 'gambar';
+  }
   const actionVerb = mediaContext.isQuoted ? 'me-reply' : 'melampirkan';
   return `[Pengguna ${actionVerb} ${mediaNoun}]`;
 }
@@ -140,7 +162,10 @@ async function askGemini({ historyRows, senderName, userMessage, isGroup, mediaC
   };
 
   if (mediaContext) {
-    payload.tools = [STICKER_TOOL_DECLARATION];
+    const declarations = mediaContext.canMakeSticker
+      ? [CREATE_STICKER_DECLARATION, CONVERT_FILE_DECLARATION]
+      : [CONVERT_FILE_DECLARATION];
+    payload.tools = [{ functionDeclarations: declarations }];
   }
 
   const response = await fetch(endpoint, {
@@ -187,6 +212,21 @@ async function askGemini({ historyRows, senderName, userMessage, isGroup, mediaC
           parsedDuration > 0
             ? parsedDuration
             : null,
+      },
+      text: textContent,
+    };
+  }
+
+  if (fnPart?.functionCall?.name === 'convert_file') {
+    const rawTarget = String(fnPart.functionCall.args?.target_format || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, '');
+    return {
+      type: 'tool_call',
+      toolName: 'convert_file',
+      args: {
+        target_format: rawTarget,
       },
       text: textContent,
     };
