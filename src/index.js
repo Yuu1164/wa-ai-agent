@@ -28,10 +28,27 @@ if (typeof net.setDefaultAutoSelectFamily === 'function') {
 }
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 
+/**
+ * Mengonversi nomor HP ke format digit internasional Indonesia (08xxx -> 628xxx).
+ */
+function normalizePhoneNumber(raw) {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  return digits.startsWith('0') ? `62${digits.slice(1)}` : digits;
+}
+
 // --- Konfigurasi Dasar ---
 const PORT = Number(process.env.PORT || 7860);
 const SESSION_ID = process.env.SESSION_ID || 'bot_utama';
 const BOT_PHONE_NUMBER = (process.env.BOT_PHONE_NUMBER || '').replace(/[^0-9]/g, '');
+const OWNER_PHONE_NUMBERS = (process.env.OWNER_PHONE_NUMBER || '')
+  .split(',')
+  .map((num) => normalizePhoneNumber(num))
+  .filter(Boolean);
+const OWNER_LIDS = (process.env.OWNER_LID || '')
+  .split(',')
+  .map((id) => String(id || '').replace(/[^0-9]/g, ''))
+  .filter(Boolean);
 
 // Batas aman video input agar RAM container tetap stabil
 const MAX_INPUT_VIDEO_SECONDS = 60;
@@ -171,6 +188,59 @@ function getBotIdentifiers(sock) {
   ].filter(Boolean);
 
   return Array.from(new Set(candidates));
+}
+
+/**
+ * Mengecek apakah pengirim DM pribadi adalah Owner yang terdaftar di OWNER_PHONE_NUMBER / OWNER_LID.
+ */
+async function isOwnerDm(sock, msg, chatJid) {
+  if (OWNER_PHONE_NUMBERS.length === 0 && OWNER_LIDS.length === 0) {
+    console.warn(
+      '[DM-BLOCK] OWNER_PHONE_NUMBER belum diatur di Environment Variables; semua DM diabaikan.'
+    );
+    return false;
+  }
+
+  const candidateJids = [
+    chatJid,
+    msg.key.remoteJidAlt,
+    msg.key.participant,
+    msg.key.participantAlt,
+  ].filter(Boolean);
+
+  // 1. Cek langsung nomor HP / LID dari JID dan alt-JID pesan
+  for (const jid of candidateJids) {
+    const user = normalizeJidUser(jid);
+    if (!user) continue;
+
+    if (jid.endsWith('@lid')) {
+      if (OWNER_LIDS.includes(user)) return true;
+    } else {
+      if (OWNER_PHONE_NUMBERS.includes(normalizePhoneNumber(user))) return true;
+    }
+  }
+
+  // 2. Jika chatJid memakai format @lid tanpa remoteJidAlt, resolusi lewat lidMapping Baileys v7
+  if (chatJid.endsWith('@lid')) {
+    const resolvedPn = await sock.signalRepository?.lidMapping
+      ?.getPNForLID?.(chatJid)
+      .catch(() => null);
+    if (resolvedPn && OWNER_PHONE_NUMBERS.includes(normalizePhoneNumber(normalizeJidUser(resolvedPn)))) {
+      return true;
+    }
+
+    const targetLidUser = normalizeJidUser(chatJid);
+    for (const ownerPn of OWNER_PHONE_NUMBERS) {
+      const resolvedLid = await sock.signalRepository?.lidMapping
+        ?.getLIDForPN?.(`${ownerPn}@s.whatsapp.net`, { useUSync: false })
+        .catch(() => null);
+      if (resolvedLid && normalizeJidUser(resolvedLid) === targetLidUser) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -667,8 +737,12 @@ async function startWhatsAppBot() {
       hasOpened = true;
       botStatus.whatsapp = 'connected';
       botStatus.lastConnectedAt = new Date().toISOString();
+      const ownerStatus =
+        OWNER_PHONE_NUMBERS.length > 0 || OWNER_LIDS.length > 0
+          ? `aktif (${OWNER_PHONE_NUMBERS.length} nomor${OWNER_LIDS.length ? `, ${OWNER_LIDS.length} LID` : ''})`
+          : 'belum diatur (semua DM diblokir)';
       console.log(
-        `[WA] Terhubung sukses! ID: ${sock.user?.id} | LID: ${sock.user?.lid || '-'} | BotIDs: [${getBotIdentifiers(sock).join(', ')}]`
+        `[WA] Terhubung sukses! ID: ${sock.user?.id} | LID: ${sock.user?.lid || '-'} | BotIDs: [${getBotIdentifiers(sock).join(', ')}] | OwnerDM: ${ownerStatus}`
       );
     }
 
@@ -728,6 +802,18 @@ async function startWhatsAppBot() {
         const contextInfo = extractContextInfo(unwrapped);
         const isGroup = chatJid.endsWith('@g.us');
         const senderName = msg.pushName || 'Pengguna';
+
+        // Batasi seluruh fitur DM pribadi hanya untuk Owner
+        if (!isGroup) {
+          const allowed = await isOwnerDm(sock, msg, chatJid);
+          if (!allowed) {
+            console.log(
+              `[DM-BLOCK] Mengabaikan DM non-owner | jid=${chatJid} | alt=${msg.key.remoteJidAlt || '-'} | nama=${senderName}`
+            );
+            continue;
+          }
+        }
+
         const stickerTarget = resolveStickerTarget(msg, unwrapped, contextInfo, chatJid);
 
         // --- 1. Perintah Pembuat Stiker (/sticker, /stikersuara, /sticker mute) — aktif di DM & Grup ---
