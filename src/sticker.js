@@ -10,44 +10,88 @@ import Webp from 'node-webpmux';
 const STICKER_PACK_NAME = process.env.STICKER_PACK_NAME || 'Inventory Random';
 const STICKER_AUTHOR = process.env.STICKER_AUTHOR || 'BotPromeks';
 
-// Batas aman ukuran stiker animasi WhatsApp (default 950 KB, masih di bawah batas 1 MB WhatsApp/Baileys)
+// Batas aman ukuran stiker animasi WhatsApp (default 950 KB, target optimal 900-950 KB di bawah batas keras 1 MB)
 const MAX_ANIMATED_WEBP_KB = Math.min(1000, Math.max(300, Number(process.env.MAX_STICKER_WEBP_KB) || 950));
 const MAX_ANIMATED_WEBP_BYTES = MAX_ANIMATED_WEBP_KB * 1024;
+const TARGET_WEBP_BYTES = Math.floor(MAX_ANIMATED_WEBP_BYTES * 0.978);
+const SWEET_SPOT_MIN_BYTES = Math.floor(MAX_ANIMATED_WEBP_BYTES * 0.945);
+const MAX_ADAPTIVE_PASSES = 4;
 const MAX_STICKER_SOUND_BYTES = 950 * 1024;
 const MAX_STICKER_SECONDS = 30;
 const DEFAULT_ANIMATED_SECONDS = MAX_STICKER_SECONDS;
 const MIN_ANIMATED_SECONDS = 1;
 
 /**
- * Mengembalikan daftar bertingkat preset resolusi, FPS, dan kompresi WebP animasi (paling tajam terlebih dahulu).
+ * Mengestimasi bobot ukuran file relatif untuk memprediksi loncatan preset yang langsung mendekati 900-950 KB.
  */
-function getAnimatedWebpLadder(durationSec) {
+function presetWeight(p) {
+  return Math.pow(p.size / 384, 2) * (p.fps / 12) * Math.pow(p.quality / 55, 0.85);
+}
+
+/**
+ * Mengembalikan kandidat preset terurut (resolusi & FPS tertinggi terlebih dahulu) serta titik probe awal.
+ */
+function getAnimatedWebpConfig(durationSec) {
   if (durationSec <= 6) {
-    return [
-      { size: 512, fps: 15, quality: 75, compressionLevel: 3 },
-      { size: 512, fps: 15, quality: 55, compressionLevel: 3 },
-      { size: 384, fps: 12, quality: 45, compressionLevel: 3 },
-    ];
+    return {
+      startIndex: 0,
+      candidates: [
+        { size: 512, fps: 15, quality: 82, compressionLevel: 3 },
+        { size: 512, fps: 15, quality: 65, compressionLevel: 3 },
+        { size: 448, fps: 15, quality: 58, compressionLevel: 3 },
+        { size: 384, fps: 15, quality: 52, compressionLevel: 3 },
+        { size: 384, fps: 12, quality: 45, compressionLevel: 3 },
+      ],
+    };
   }
   if (durationSec <= 12) {
-    return [
-      { size: 512, fps: 15, quality: 65, compressionLevel: 2 },
-      { size: 384, fps: 12, quality: 50, compressionLevel: 3 },
-      { size: 320, fps: 10, quality: 40, compressionLevel: 3 },
-    ];
+    return {
+      startIndex: 1,
+      candidates: [
+        { size: 512, fps: 15, quality: 80, compressionLevel: 3 },
+        { size: 512, fps: 15, quality: 65, compressionLevel: 2 },
+        { size: 448, fps: 15, quality: 58, compressionLevel: 3 },
+        { size: 384, fps: 15, quality: 55, compressionLevel: 3 },
+        { size: 384, fps: 12, quality: 50, compressionLevel: 3 },
+        { size: 352, fps: 12, quality: 44, compressionLevel: 3 },
+        { size: 320, fps: 12, quality: 40, compressionLevel: 3 },
+        { size: 320, fps: 10, quality: 40, compressionLevel: 3 },
+      ],
+    };
   }
   if (durationSec <= 20) {
-    return [
-      { size: 384, fps: 12, quality: 55, compressionLevel: 2 },
-      { size: 320, fps: 10, quality: 45, compressionLevel: 3 },
-      { size: 288, fps: 10, quality: 35, compressionLevel: 3 },
-    ];
+    return {
+      startIndex: 2,
+      candidates: [
+        { size: 512, fps: 15, quality: 70, compressionLevel: 3 },
+        { size: 448, fps: 15, quality: 60, compressionLevel: 3 },
+        { size: 384, fps: 15, quality: 58, compressionLevel: 2 },
+        { size: 384, fps: 12, quality: 52, compressionLevel: 3 },
+        { size: 352, fps: 12, quality: 46, compressionLevel: 3 },
+        { size: 320, fps: 12, quality: 42, compressionLevel: 3 },
+        { size: 320, fps: 10, quality: 42, compressionLevel: 3 },
+        { size: 288, fps: 10, quality: 38, compressionLevel: 3 },
+        { size: 256, fps: 10, quality: 34, compressionLevel: 3 },
+        { size: 256, fps: 8, quality: 30, compressionLevel: 3 },
+      ],
+    };
   }
-  return [
-    { size: 384, fps: 12, quality: 50, compressionLevel: 2 },
-    { size: 320, fps: 10, quality: 38, compressionLevel: 3 },
-    { size: 256, fps: 8, quality: 30, compressionLevel: 3 },
-  ];
+  return {
+    startIndex: 3,
+    candidates: [
+      { size: 512, fps: 15, quality: 65, compressionLevel: 3 },
+      { size: 448, fps: 15, quality: 58, compressionLevel: 3 },
+      { size: 384, fps: 15, quality: 58, compressionLevel: 3 },
+      { size: 384, fps: 12, quality: 52, compressionLevel: 2 },
+      { size: 352, fps: 12, quality: 46, compressionLevel: 3 },
+      { size: 320, fps: 12, quality: 40, compressionLevel: 3 },
+      { size: 320, fps: 10, quality: 42, compressionLevel: 3 },
+      { size: 288, fps: 10, quality: 40, compressionLevel: 3 },
+      { size: 288, fps: 10, quality: 30, compressionLevel: 3 },
+      { size: 256, fps: 10, quality: 34, compressionLevel: 3 },
+      { size: 256, fps: 8, quality: 30, compressionLevel: 3 },
+    ],
+  };
 }
 
 /**
@@ -241,7 +285,7 @@ async function extractStickerSound(inputPath, outputBasePath, durationSec, start
  * @param {number} options.startSeconds - Waktu mulai potongan video dalam detik (default 0)
  * @param {number|null} options.durationSeconds - Lama potongan dalam detik (1-30, default penuh sesuai video maks 30 detik; visual & audio selalu sinkron)
  * @param {number} options.videoDurationSeconds - Durasi total video asli dalam detik (opsional, agar video pendek memakai preset resolusi lebih jernih)
- * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean, startSeconds: number, durationSeconds: number, audioDurationSeconds: number, width: number, fps: number }>}
+ * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean, startSeconds: number, durationSeconds: number, audioDurationSeconds: number, width: number, fps: number, quality: number }>}
  */
 async function createWhatsAppSticker(
   mediaBuffer,
@@ -287,20 +331,112 @@ async function createWhatsAppSticker(
           ? Math.min(requestedTotalSec, remainingVideoSec)
           : requestedTotalSec;
 
-      const ladder = getAnimatedWebpLadder(finalDurationSec);
-      let activePreset = ladder[0];
-      let webpBuffer = Buffer.alloc(0);
+      const { candidates, startIndex } = getAnimatedWebpConfig(finalDurationSec);
+      const tried = new Set();
+      const keyOf = (p) => `${p.size}_${p.fps}_${p.quality}_${p.compressionLevel}`;
+      let cur = { ...candidates[startIndex] };
+      let best = null;
 
-      for (const preset of ladder) {
-        activePreset = preset;
+      // Pencarian adaptif maks 4 pass: kejar zona optimal ~900-950 KB dengan FPS & resolusi tertinggi
+      for (let step = 0; step < MAX_ADAPTIVE_PASSES; step++) {
+        const k = keyOf(cur);
+        if (tried.has(k)) break;
+        tried.add(k);
+
         await encodeAnimatedWebp(inputPath, outputPath, {
           seekArgs,
           durationSec: finalDurationSec,
-          ...preset,
+          ...cur,
         });
-        webpBuffer = await fs.readFile(outputPath);
-        if (webpBuffer.length <= MAX_ANIMATED_WEBP_BYTES) {
+        const buf = await fs.readFile(outputPath);
+        const sz = buf.length;
+
+        if (sz <= MAX_ANIMATED_WEBP_BYTES) {
+          const w = presetWeight(cur);
+          if (!best || w > best.weight || (w === best.weight && sz > best.buffer.length)) {
+            best = { buffer: buf, preset: { ...cur }, weight: w };
+          }
+
+          if (
+            sz >= SWEET_SPOT_MIN_BYTES ||
+            (cur.size >= 512 && cur.fps >= 15 && cur.quality >= 82)
+          ) {
+            break;
+          }
+
+          const clFactor = cur.compressionLevel < 3 ? 0.92 : 1.0;
+          const ratioUp = TARGET_WEBP_BYTES / Math.max(1, sz * clFactor);
+
+          if (ratioUp >= 1.32) {
+            const targetW = presetWeight(cur) * ratioUp * 0.96;
+            const higher = candidates.find(
+              (p) =>
+                presetWeight(p) <= targetW &&
+                (p.size > cur.size || p.fps > cur.fps) &&
+                !tried.has(keyOf(p))
+            );
+            if (higher) {
+              cur = { ...higher };
+              continue;
+            }
+          }
+
+          if (cur.quality < 88) {
+            const nextQ = Math.min(
+              88,
+              Math.max(cur.quality + 4, Math.round(cur.quality * Math.pow(ratioUp, 1.1)))
+            );
+            const nextPreset = { ...cur, quality: nextQ, compressionLevel: 3 };
+            if (nextQ > cur.quality && !tried.has(keyOf(nextPreset))) {
+              cur = nextPreset;
+              continue;
+            }
+          }
           break;
+        } else {
+          const clFactor = cur.compressionLevel < 3 ? 0.92 : 1.0;
+          const ratioDown = TARGET_WEBP_BYTES / Math.max(1, sz * clFactor);
+
+          if (ratioDown >= 0.78 && cur.quality >= 26) {
+            const nextQ = Math.max(
+              20,
+              Math.min(cur.quality - 4, Math.floor(cur.quality * Math.pow(ratioDown, 1.2)))
+            );
+            const nextPreset = { ...cur, quality: nextQ, compressionLevel: 3 };
+            if (!tried.has(keyOf(nextPreset))) {
+              cur = nextPreset;
+              continue;
+            }
+          }
+
+          const targetW = presetWeight(cur) * ratioDown * 1.05;
+          const lower =
+            candidates.find((p) => presetWeight(p) <= targetW && !tried.has(keyOf(p))) ||
+            [...candidates].reverse().find((p) => !tried.has(keyOf(p))) ||
+            candidates[candidates.length - 1];
+          cur = { ...lower };
+        }
+      }
+
+      let activePreset = best?.preset || candidates[candidates.length - 1];
+      let webpBuffer = best?.buffer || Buffer.alloc(0);
+
+      // Cadangan jika seluruh 4 pass adaptif masih > 950 KB
+      if (!best) {
+        const emergencyPresets = [
+          { size: 288, fps: 10, quality: 30, compressionLevel: 3 },
+          { size: 256, fps: 8, quality: 25, compressionLevel: 3 },
+        ];
+        for (const fallback of emergencyPresets) {
+          if (tried.has(keyOf(fallback))) continue;
+          activePreset = fallback;
+          await encodeAnimatedWebp(inputPath, outputPath, {
+            seekArgs,
+            durationSec: finalDurationSec,
+            ...fallback,
+          });
+          webpBuffer = await fs.readFile(outputPath);
+          if (webpBuffer.length <= MAX_ANIMATED_WEBP_BYTES) break;
         }
       }
 
@@ -339,6 +475,7 @@ async function createWhatsAppSticker(
         audioDurationSeconds: soundBuffer ? finalDurationSec : 0,
         width: activePreset.size,
         fps: activePreset.fps,
+        quality: activePreset.quality,
       };
     } else {
       // Konversi PNG/JPG/WebP -> stiker statis 512x512 (1 frame, 1 thread, cepat & menjaga transparansi PNG)
@@ -370,6 +507,7 @@ async function createWhatsAppSticker(
         audioDurationSeconds: 0,
         width: 512,
         fps: 0,
+        quality: 80,
       };
     }
   } finally {

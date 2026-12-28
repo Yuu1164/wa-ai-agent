@@ -957,6 +957,7 @@ async function handleStickerCommand(
       audioDurationSeconds: audioSec,
       width: stickerWidth,
       fps: stickerFps,
+      quality: stickerQuality,
     } = await createWhatsAppSticker(mediaBuffer, {
       isAnimated: mediaInfo.isAnimated,
       inputExt: mediaInfo.inputExt,
@@ -973,7 +974,7 @@ async function handleStickerCommand(
     };
 
     await sock.sendMessage(chatJid, stickerPayload, { quoted: msg });
-    const qualityTag = isAnimated && stickerWidth ? `${stickerWidth}px@${stickerFps}fps` : 'static';
+    const qualityTag = isAnimated && stickerWidth ? `${stickerWidth}px@${stickerFps}fps q${stickerQuality}` : 'static';
     console.log(
       `[STICKER] Terkirim | visual=${visualSec}s | audio=${audioSec}s | ${qualityTag} | webp=${stickerBuffer.length}B | sound=${soundBuffer ? soundBuffer.length : 0}B`
     );
