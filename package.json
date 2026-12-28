@@ -1,7 +1,8 @@
 {
   "name": "wa-ai-agent-tidb",
-  "version": "1.1.0",
-  "description": "AI Agent WhatsApp dengan Baileys Pairing Code, TiDB Serverless, Gemini API, dan Pembuat Stiker",
+  "version": "1.2.0",
+  "type": "module",
+  "description": "AI Agent WhatsApp dengan Baileys Pairing Code, TiDB Serverless, Gemini API (Function Calling), dan Pembuat Stiker Bersuara",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js"
@@ -11,7 +12,7 @@
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "^7.3.1",
     "dotenv": "^16.4.7",
     "ffmpeg-static": "^5.2.0",
     "mysql2": "^3.11.5",

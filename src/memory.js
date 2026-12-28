@@ -1,4 +1,4 @@
-const { pool } = require('./db');
+import { pool } from './db.js';
 
 // Batas memori default dari Environment Variable (aman di rentang 2 sampai 20 pesan)
 const DEFAULT_MEMORY_LIMIT = Math.max(
@@ -74,8 +74,4 @@ async function clearChatMemory(chatJid) {
   );
 }
 
-module.exports = {
-  getRecentMessages,
-  saveMessage,
-  clearChatMemory,
-};
+export { getRecentMessages, saveMessage, clearChatMemory };

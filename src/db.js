@@ -1,4 +1,4 @@
-const mysql = require('mysql2/promise');
+import mysql from 'mysql2/promise';
 
 // Pastikan seluruh variabel database yang wajib sudah terisi sebelum aplikasi berjalan
 const requiredEnvVars = ['TIDB_HOST', 'TIDB_USER', 'TIDB_PASSWORD', 'TIDB_DATABASE'];
@@ -42,7 +42,4 @@ async function testDbConnection() {
   }
 }
 
-module.exports = {
-  pool,
-  testDbConnection,
-};
+export { pool, testDbConnection };

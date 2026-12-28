@@ -1,5 +1,5 @@
-const { initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
-const { pool } = require('./db');
+import { initAuthCreds, BufferJSON, proto } from '@whiskeysockets/baileys';
+import { pool } from './db.js';
 
 /**
  * Custom Auth State untuk Baileys yang menyimpan seluruh sesi login ke TiDB Serverless.
@@ -132,6 +132,25 @@ async function useTiDBAuthState(sessionId = 'bot_utama') {
 
           await Promise.all(tasks);
         },
+
+        /**
+         * Mengembalikan seluruh ID untuk tipe kunci tertentu (dibutuhkan Baileys v7.2+ untuk pembersihan message-secret).
+         */
+        async *listIds(type) {
+          const prefix = `${type}-`;
+          const [rows] = await pool.execute(
+            `SELECT data_key
+             FROM baileys_auth_state
+             WHERE session_id = ? AND data_key LIKE ?`,
+            [sessionId, `${prefix}%`]
+          );
+
+          for (const row of rows) {
+            if (row.data_key.startsWith(prefix)) {
+              yield row.data_key.slice(prefix.length);
+            }
+          }
+        },
       },
     },
     saveCreds: async () => {
@@ -141,6 +160,4 @@ async function useTiDBAuthState(sessionId = 'bot_utama') {
   };
 }
 
-module.exports = {
-  useTiDBAuthState,
-};
+export { useTiDBAuthState };
