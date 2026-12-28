@@ -33,6 +33,10 @@ const PORT = Number(process.env.PORT || 7860);
 const SESSION_ID = process.env.SESSION_ID || 'bot_utama';
 const BOT_PHONE_NUMBER = (process.env.BOT_PHONE_NUMBER || '').replace(/[^0-9]/g, '');
 
+// Batas aman video input agar RAM container tetap stabil
+const MAX_INPUT_VIDEO_SECONDS = 60;
+const MAX_INPUT_VIDEO_BYTES = 20 * 1024 * 1024;
+
 // Logger silent untuk Baileys agar log server tetap bersih
 const baileysLogger = pino({ level: 'silent' });
 
@@ -154,13 +158,32 @@ function getBotIdentifiers(sock) {
 }
 
 /**
+ * Mengonversi nilai ukuran file protobuf (number atau Long) menjadi angka byte.
+ */
+function toByteLength(value) {
+  if (!value) return 0;
+  if (typeof value === 'object' && typeof value.toNumber === 'function') {
+    return value.toNumber();
+  }
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+/**
  * 7. Mendeteksi media yang bisa dijadikan stiker (PNG/JPG/WebP/GIF/Video pendek/Dokumen PNG-GIF)
  */
 function detectStickerMedia(unwrapped) {
   if (unwrapped.imageMessage) {
     const mime = unwrapped.imageMessage.mimetype || 'image/jpeg';
     const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-    return { isAnimated: false, inputExt: ext, seconds: 0, kind: 'image', canHaveSound: false };
+    return {
+      isAnimated: false,
+      inputExt: ext,
+      seconds: 0,
+      fileLength: toByteLength(unwrapped.imageMessage.fileLength),
+      kind: 'image',
+      canHaveSound: false,
+    };
   }
 
   if (unwrapped.videoMessage) {
@@ -169,6 +192,7 @@ function detectStickerMedia(unwrapped) {
       isAnimated: true,
       inputExt: 'mp4',
       seconds: Number(unwrapped.videoMessage.seconds || 0),
+      fileLength: toByteLength(unwrapped.videoMessage.fileLength),
       kind: isGif ? 'gif' : 'video',
       canHaveSound: !isGif,
     };
@@ -176,15 +200,16 @@ function detectStickerMedia(unwrapped) {
 
   if (unwrapped.documentMessage) {
     const mime = (unwrapped.documentMessage.mimetype || '').toLowerCase();
+    const fileLength = toByteLength(unwrapped.documentMessage.fileLength);
     if (mime.startsWith('image/gif')) {
-      return { isAnimated: true, inputExt: 'gif', seconds: 0, kind: 'gif', canHaveSound: false };
+      return { isAnimated: true, inputExt: 'gif', seconds: 0, fileLength, kind: 'gif', canHaveSound: false };
     }
     if (mime.startsWith('image/')) {
       const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-      return { isAnimated: false, inputExt: ext, seconds: 0, kind: 'image', canHaveSound: false };
+      return { isAnimated: false, inputExt: ext, seconds: 0, fileLength, kind: 'image', canHaveSound: false };
     }
     if (mime.startsWith('video/')) {
-      return { isAnimated: true, inputExt: 'mp4', seconds: 0, kind: 'video', canHaveSound: true };
+      return { isAnimated: true, inputExt: 'mp4', seconds: 0, fileLength, kind: 'video', canHaveSound: true };
     }
   }
 
@@ -227,28 +252,131 @@ function resolveStickerTarget(msg, unwrapped, contextInfo, chatJid) {
 }
 
 /**
- * Mem-parsing perintah stiker (/sticker, /stikersuara, /sticker mute, dll.).
+ * Mengonversi token waktu seperti "0:20", "1:05", "15", atau "15s" menjadi angka detik.
+ */
+function parseTimeToken(token) {
+  const cleaned = (token || '').trim().toLowerCase();
+  if (!cleaned) return null;
+
+  const mmss = cleaned.match(/^(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/);
+  if (mmss) {
+    const minutes = Number(mmss[1]);
+    const seconds = Number(mmss[2]);
+    if (Number.isFinite(minutes) && Number.isFinite(seconds) && seconds < 60) {
+      return minutes * 60 + seconds;
+    }
+    return null;
+  }
+
+  const secOnly = cleaned.match(/^(\d+(?:\.\d+)?)(?:s|d|detik)?$/);
+  if (secOnly) {
+    const seconds = Number(secOnly[1]);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+  }
+
+  return null;
+}
+
+/**
+ * Mem-parsing rentang waktu potongan video (misal "0:20-0:26", "15 sampai 21", "0:20 0:26", atau "15").
+ */
+function parseTimeRangeFromArgs(argString) {
+  const trimmed = (argString || '')
+    .trim()
+    .replace(/^(?:dari|mulai|start|detik(?:\s+ke)?)\s+/i, '')
+    .trim();
+
+  if (!trimmed) {
+    return { startSeconds: 0, durationSeconds: null };
+  }
+
+  const rangeMatch = trimmed.match(/^(.+?)\s*(?:-|–|sampai(?:\s+dengan)?|s\/?d|to|hingga)\s*(.+)$/i);
+  if (rangeMatch) {
+    const start = parseTimeToken(rangeMatch[1]);
+    const end = parseTimeToken(rangeMatch[2]);
+    if (start !== null) {
+      return {
+        startSeconds: start,
+        durationSeconds: end !== null && end > start ? end - start : null,
+      };
+    }
+  }
+
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length >= 2) {
+    const start = parseTimeToken(tokens[0]);
+    const end = parseTimeToken(tokens[1]);
+    if (start !== null && end !== null) {
+      return {
+        startSeconds: start,
+        durationSeconds: end > start ? end - start : null,
+      };
+    }
+  }
+
+  if (tokens.length === 1) {
+    const start = parseTimeToken(tokens[0]);
+    if (start !== null) {
+      return { startSeconds: start, durationSeconds: null };
+    }
+  }
+
+  return { startSeconds: 0, durationSeconds: null };
+}
+
+/**
+ * Mem-parsing perintah stiker (/sticker, /stikersuara, /sticker mute, beserta opsional detik mulai/rentang).
  */
 function parseStickerCommand(text) {
   const trimmed = (text || '').trim();
-  if (/^\/(stiker|sticker)[_-]?(suara|sound)(\s|$)/i.test(trimmed)) {
-    return { isCommand: true, withSound: true, explicitSoundRequest: true };
+  const soundPrefixMatch = trimmed.match(/^\/(?:stiker|sticker)[_-]?(?:suara|sound)(?:\s+(.*))?$/i);
+  if (soundPrefixMatch) {
+    const { startSeconds, durationSeconds } = parseTimeRangeFromArgs(soundPrefixMatch[1] || '');
+    return {
+      isCommand: true,
+      withSound: true,
+      explicitSoundRequest: true,
+      startSeconds,
+      durationSeconds,
+    };
   }
 
-  const match = trimmed.match(/^\/(sticker|stiker)(?:\s+(.+))?$/i);
+  const match = trimmed.match(/^\/(?:sticker|stiker)(?:\s+(.+))?$/i);
   if (!match) {
-    return { isCommand: false, withSound: null, explicitSoundRequest: false };
+    return {
+      isCommand: false,
+      withSound: null,
+      explicitSoundRequest: false,
+      startSeconds: 0,
+      durationSeconds: null,
+    };
   }
 
-  const arg = (match[2] || '').trim().toLowerCase();
-  if (/^(suara|sound|audio|bersuara)\b/.test(arg)) {
-    return { isCommand: true, withSound: true, explicitSoundRequest: true };
-  }
-  if (/^(mute|bisu|silent|tanpa\s+suara|nosound|no\s+sound)\b/.test(arg)) {
-    return { isCommand: true, withSound: false, explicitSoundRequest: false };
+  let rest = (match[1] || '').trim();
+  let withSound = null;
+  let explicitSoundRequest = false;
+
+  const soundArgMatch = rest.match(/^(suara|sound|audio|bersuara)(?:\s+(.*))?$/i);
+  const muteArgMatch = rest.match(/^(mute|bisu|silent|tanpa\s+suara|nosound|no\s+sound)(?:\s+(.*))?$/i);
+
+  if (soundArgMatch) {
+    withSound = true;
+    explicitSoundRequest = true;
+    rest = (soundArgMatch[2] || '').trim();
+  } else if (muteArgMatch) {
+    withSound = false;
+    rest = (muteArgMatch[2] || '').trim();
   }
 
-  return { isCommand: true, withSound: null, explicitSoundRequest: false };
+  const { startSeconds, durationSeconds } = parseTimeRangeFromArgs(rest);
+
+  return {
+    isCommand: true,
+    withSound,
+    explicitSoundRequest,
+    startSeconds,
+    durationSeconds,
+  };
 }
 
 /**
@@ -294,7 +422,7 @@ async function handleStickerCommand(
   msg,
   stickerTarget,
   chatJid,
-  { withSound = null, explicitSoundRequest = false } = {}
+  { withSound = null, explicitSoundRequest = false, startSeconds = 0, durationSeconds = null } = {}
 ) {
   if (!stickerTarget) {
     await sock.sendMessage(
@@ -302,8 +430,8 @@ async function handleStickerCommand(
       {
         text:
           'Cara pakai pembuat stiker:\n' +
-          '1. Kirim atau *reply* gambar/GIF/video dengan `/sticker` atau `/stikersuara`, *atau*\n' +
-          '2. Langsung chat AI sambil kirim/reply video, misal: _"buatin stiker bersuara"_ atau _"jadikan stiker tanpa suara"_.',
+          '1. Kirim atau *reply* gambar/GIF/video (maks 60 detik) dengan `/sticker`, `/stikersuara`, atau `/stikersuara 0:20-0:26`, *atau*\n' +
+          '2. Langsung chat AI sambil kirim/reply video, misal: _"buatin stiker bersuara dari detik ke-15"_ atau _"ambil bagian 0:20 sampai 0:26"_.',
       },
       { quoted: msg }
     );
@@ -312,11 +440,34 @@ async function handleStickerCommand(
 
   const { mediaInfo, targetDownloadMsg } = stickerTarget;
 
-  // Batasi video yang terlalu panjang (> 30 detik) agar tidak membebani RAM server
-  if (mediaInfo.seconds > 30) {
+  // Batasi video input maksimal 60 detik & 20 MB agar RAM container tetap aman
+  if (mediaInfo.seconds > MAX_INPUT_VIDEO_SECONDS) {
     await sock.sendMessage(
       chatJid,
-      { text: 'Video terlalu panjang (maksimal 30 detik). Kirim GIF atau video pendek ya!' },
+      { text: 'Video terlalu panjang (maksimal 60 detik). Kirim video ≤ 60 detik ya!' },
+      { quoted: msg }
+    );
+    return { sent: false, hasSound: false };
+  }
+
+  if (mediaInfo.fileLength > MAX_INPUT_VIDEO_BYTES) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Ukuran file video terlalu besar (maksimal 20 MB). Kompres atau kirim video yang lebih ringan ya!' },
+      { quoted: msg }
+    );
+    return { sent: false, hasSound: false };
+  }
+
+  const parsedStart = Number(startSeconds);
+  const safeStartSec = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0;
+
+  if (mediaInfo.isAnimated && mediaInfo.seconds > 0 && safeStartSec >= mediaInfo.seconds) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Waktu mulai (${safeStartSec} detik) melebihi durasi video (${mediaInfo.seconds} detik). Pilih detik yang ada di dalam video ya!`,
+      },
       { quoted: msg }
     );
     return { sent: false, hasSound: false };
@@ -332,11 +483,22 @@ async function handleStickerCommand(
     // Unduh media dari server WhatsApp menggunakan jalur IPv4
     const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
 
+    if (mediaBuffer.length > MAX_INPUT_VIDEO_BYTES) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Ukuran file video terlalu besar (maksimal 20 MB). Kompres atau kirim video yang lebih ringan ya!' },
+        { quoted: msg }
+      );
+      return { sent: false, hasSound: false };
+    }
+
     // Konversi menjadi stiker WebP 512x512 (+ audio Ogg Opus jika stiker bersuara)
     const { stickerBuffer, soundBuffer, isAnimated } = await createWhatsAppSticker(mediaBuffer, {
       isAnimated: mediaInfo.isAnimated,
       inputExt: mediaInfo.inputExt,
       withSound: wantSound,
+      startSeconds: safeStartSec,
+      durationSeconds,
     });
 
     const stickerPayload = {
@@ -525,6 +687,8 @@ async function startWhatsAppBot() {
           await handleStickerCommand(sock, msg, stickerTarget, chatJid, {
             withSound: directStickerCmd.withSound,
             explicitSoundRequest: directStickerCmd.explicitSoundRequest,
+            startSeconds: directStickerCmd.startSeconds,
+            durationSeconds: directStickerCmd.durationSeconds,
           });
           continue;
         }
@@ -538,8 +702,8 @@ async function startWhatsAppBot() {
                 '*Menu BotPromeks AI*\n\n' +
                 '• *Chat AI (DM):* Langsung kirim pesan apa saja\n' +
                 '• *Chat AI (Grup):* Pakai `/ai <pertanyaan>`, tag `@BotPromeks`, ketik `@bot`, atau *reply* pesan bot\n' +
-                '• *Buat Stiker (Perintah):* Kirim atau *reply* gambar/GIF/video dengan `/sticker` atau `/stikersuara` (Pack: _Inventory Random_)\n' +
-                '• *Buat Stiker lewat AI:* Kirim atau *reply* media lalu chat biasa ke AI, misal _"buatin stiker bersuara"_ atau _"jadikan stiker tanpa suara"_\n' +
+                '• *Buat Stiker (Perintah):* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara`, atau `/stikersuara 0:20-0:26` (Pack: _Inventory Random_)\n' +
+                '• *Buat Stiker lewat AI:* Kirim/reply video lalu chat biasa ke AI, misal _"buatin stiker bersuara dari detik ke-15"_ atau _"ambil bagian 0:20 sampai 0:26"_\n' +
                 '• *Hapus Memori:* Ketik `/reset` (atau `/ai reset` di grup)',
             },
             { quoted: msg }
@@ -570,6 +734,8 @@ async function startWhatsAppBot() {
             await handleStickerCommand(sock, msg, stickerTarget, chatJid, {
               withSound: groupStickerCmd.withSound,
               explicitSoundRequest: groupStickerCmd.explicitSoundRequest,
+              startSeconds: groupStickerCmd.startSeconds,
+              durationSeconds: groupStickerCmd.durationSeconds,
             });
             continue;
           }
@@ -592,6 +758,8 @@ async function startWhatsAppBot() {
             await handleStickerCommand(sock, msg, stickerTarget, chatJid, {
               withSound: dmStickerCmd.withSound,
               explicitSoundRequest: dmStickerCmd.explicitSoundRequest,
+              startSeconds: dmStickerCmd.startSeconds,
+              durationSeconds: dmStickerCmd.durationSeconds,
             });
             continue;
           }
@@ -631,13 +799,17 @@ async function startWhatsAppBot() {
 
         if (aiResult.type === 'tool_call' && aiResult.toolName === 'create_sticker' && stickerTarget) {
           const wantSound = Boolean(aiResult.args?.with_sound);
+          const startSec = Number(aiResult.args?.start_seconds || 0);
+          const durSec = aiResult.args?.duration_seconds ?? null;
           console.log(
-            `[AI-STICKER] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | kind=${stickerTarget.mediaInfo.kind} | withSound=${wantSound}`
+            `[AI-STICKER] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | kind=${stickerTarget.mediaInfo.kind} | withSound=${wantSound} | start=${startSec}s dur=${durSec ?? 'default'}s`
           );
 
           const result = await handleStickerCommand(sock, msg, stickerTarget, chatJid, {
             withSound: wantSound,
             explicitSoundRequest: wantSound,
+            startSeconds: startSec,
+            durationSeconds: durSec,
           });
 
           if (result.sent) {

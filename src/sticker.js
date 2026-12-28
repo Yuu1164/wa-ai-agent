@@ -13,6 +13,9 @@ const STICKER_AUTHOR = process.env.STICKER_AUTHOR || 'BotPromeks';
 // Batas aman ukuran stiker animasi WhatsApp (500 KB) dan audio stiker (di bawah batas 1 MB Baileys)
 const MAX_ANIMATED_WEBP_BYTES = 500 * 1024;
 const MAX_STICKER_SOUND_BYTES = 950 * 1024;
+const DEFAULT_ANIMATED_SECONDS = 6;
+const MAX_ANIMATED_SECONDS = 10;
+const MIN_ANIMATED_SECONDS = 1;
 
 /**
  * Menjalankan binary ffmpeg-static dengan optimasi ramah CPU container kecil.
@@ -75,12 +78,13 @@ function isNoAudioStreamError(message = '') {
 }
 
 /**
- * Mengekstrak audio dari video menjadi format Ogg Opus (atau fallback M4A AAC) dengan durasi sinkron.
+ * Mengekstrak audio dari video menjadi format Ogg Opus (atau fallback M4A AAC) dengan waktu mulai & durasi sinkron.
  * Mengembalikan Buffer audio atau null jika video bisu / audio melebihi batas ukuran.
  */
-async function extractStickerSound(inputPath, outputBasePath, durationSec) {
+async function extractStickerSound(inputPath, outputBasePath, durationSec, startSec = 0) {
   const oggPath = `${outputBasePath}.ogg`;
   const m4aPath = `${outputBasePath}.m4a`;
+  const seekArgs = startSec > 0 ? ['-ss', String(startSec)] : [];
 
   const buildArgs = (useOgg, bitrate) =>
     useOgg
@@ -89,6 +93,7 @@ async function extractStickerSound(inputPath, outputBasePath, durationSec) {
           '-y',
           '-loglevel', 'error',
           '-threads', '1',
+          ...seekArgs,
           '-i', inputPath,
           '-t', String(durationSec),
           '-vn',
@@ -105,6 +110,7 @@ async function extractStickerSound(inputPath, outputBasePath, durationSec) {
           '-y',
           '-loglevel', 'error',
           '-threads', '1',
+          ...seekArgs,
           '-i', inputPath,
           '-t', String(durationSec),
           '-vn',
@@ -167,11 +173,19 @@ async function extractStickerSound(inputPath, outputBasePath, durationSec) {
  * @param {boolean} options.isAnimated - true jika sumber berupa GIF atau video pendek
  * @param {string} options.inputExt - Ekstensi sementara (misal 'png', 'jpg', 'gif', 'mp4')
  * @param {boolean} options.withSound - true untuk mengekstrak audio video sebagai stiker bersuara
- * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean }>}
+ * @param {number} options.startSeconds - Waktu mulai potongan video dalam detik (default 0)
+ * @param {number|null} options.durationSeconds - Lama potongan stiker dalam detik (1-10, default 6)
+ * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean, startSeconds: number, durationSeconds: number }>}
  */
 async function createWhatsAppSticker(
   mediaBuffer,
-  { isAnimated = false, inputExt = 'bin', withSound = false } = {}
+  {
+    isAnimated = false,
+    inputExt = 'bin',
+    withSound = false,
+    startSeconds = 0,
+    durationSeconds = null,
+  } = {}
 ) {
   const uniqueId = crypto.randomBytes(8).toString('hex');
   const tmpDir = os.tmpdir();
@@ -179,19 +193,32 @@ async function createWhatsAppSticker(
   const outputPath = path.join(tmpDir, `stiker_out_${uniqueId}.webp`);
   const audioBasePath = path.join(tmpDir, `stiker_snd_${uniqueId}`);
 
+  const parsedStart = Number(startSeconds);
+  const safeStartSec = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0;
+  const parsedDuration = Number(durationSeconds);
+  const requestedDurationSec =
+    durationSeconds !== null &&
+    durationSeconds !== undefined &&
+    Number.isFinite(parsedDuration) &&
+    parsedDuration > 0
+      ? Math.min(MAX_ANIMATED_SECONDS, Math.max(MIN_ANIMATED_SECONDS, parsedDuration))
+      : DEFAULT_ANIMATED_SECONDS;
+  const seekArgs = safeStartSec > 0 ? ['-ss', String(safeStartSec)] : [];
+
   try {
     // Simpan media sementara ke /tmp agar FFmpeg bisa membacanya
     await fs.writeFile(inputPath, mediaBuffer);
 
     if (isAnimated) {
-      let finalDurationSec = 6;
+      let finalDurationSec = requestedDurationSec;
 
-      // Konversi GIF/MP4 -> stiker animasi WebP 512x512 (maksimal 6 detik, 12 fps, 1 thread agar tidak macet)
+      // Konversi GIF/MP4 -> stiker animasi WebP 512x512 (default 6 detik, 12 fps, 1 thread agar tidak macet)
       await runFfmpeg([
         '-nostdin',
         '-y',
         '-loglevel', 'error',
         '-threads', '1',
+        ...seekArgs,
         '-i', inputPath,
         '-t', String(finalDurationSec),
         '-vcodec', 'libwebp',
@@ -209,12 +236,13 @@ async function createWhatsAppSticker(
 
       // Jika ukuran stiker animasi melebihi 500 KB, kompres otomatis agar pasti diterima WhatsApp
       if (webpBuffer.length > MAX_ANIMATED_WEBP_BYTES) {
-        finalDurationSec = 5;
+        finalDurationSec = Math.min(finalDurationSec, 5);
         await runFfmpeg([
           '-nostdin',
           '-y',
           '-loglevel', 'error',
           '-threads', '1',
+          ...seekArgs,
           '-i', inputPath,
           '-t', String(finalDurationSec),
           '-vcodec', 'libwebp',
@@ -234,13 +262,20 @@ async function createWhatsAppSticker(
       let soundBuffer = null;
 
       if (withSound && inputExt !== 'gif') {
-        soundBuffer = await extractStickerSound(inputPath, audioBasePath, finalDurationSec);
+        soundBuffer = await extractStickerSound(
+          inputPath,
+          audioBasePath,
+          finalDurationSec,
+          safeStartSec
+        );
       }
 
       return {
         stickerBuffer,
         soundBuffer,
         isAnimated: true,
+        startSeconds: safeStartSec,
+        durationSeconds: finalDurationSec,
       };
     } else {
       // Konversi PNG/JPG/WebP -> stiker statis 512x512 (1 frame, 1 thread, cepat & menjaga transparansi PNG)
@@ -267,6 +302,8 @@ async function createWhatsAppSticker(
         stickerBuffer,
         soundBuffer: null,
         isAnimated: false,
+        startSeconds: 0,
+        durationSeconds: 0,
       };
     }
   } finally {

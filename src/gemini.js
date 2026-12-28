@@ -9,7 +9,7 @@ const SYSTEM_PROMPT = [
   'Gunakan bahasa Indonesia yang natural (atau ikuti bahasa yang dipakai pengguna).',
   'Jika berada di dalam grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang berbicara.',
   'Hindari format tabel Markdown yang lebar karena sulit dibaca di WhatsApp; gunakan poin singkat jika perlu.',
-  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media.',
+  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15" atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
 ].join(' ');
 
 // Deklarasi tool Gemini untuk pembuatan stiker (hanya dikirim saat pesan memuat/me-reply media)
@@ -26,6 +26,16 @@ const STICKER_TOOL_DECLARATION = {
             type: 'BOOLEAN',
             description:
               'Isi true jika pengguna meminta stiker bersuara/pakai audio/ada suaranya, atau mengirim video dan minta dijadikan stiker tanpa melarang suara. Isi false jika pengguna meminta stiker tanpa suara/bisu/mute, atau jika medianya gambar/GIF.',
+          },
+          start_seconds: {
+            type: 'NUMBER',
+            description:
+              'Waktu mulai potongan video dalam detik (misal 15 untuk detik ke-15, 20 untuk 0:20, 75 untuk 1:15). Isi 0 jika pengguna tidak menyebut waktu mulai.',
+          },
+          duration_seconds: {
+            type: 'NUMBER',
+            description:
+              'Lama potongan stiker dalam detik (1 sampai 10, default 6). Jika pengguna menyebut rentang seperti "0:20 sampai 0:26", hitung selisihnya (6). Kosongkan atau isi 6 jika tidak disebutkan.',
           },
         },
         required: ['with_sound'],
@@ -160,11 +170,23 @@ async function askGemini({ historyRows, senderName, userMessage, isGroup, mediaC
 
   const fnPart = parts.find((part) => part.functionCall);
   if (fnPart?.functionCall?.name === 'create_sticker') {
+    const rawArgs = fnPart.functionCall.args || {};
+    const parsedStart = Number(rawArgs.start_seconds);
+    const parsedDuration = Number(rawArgs.duration_seconds);
+
     return {
       type: 'tool_call',
       toolName: 'create_sticker',
       args: {
-        with_sound: Boolean(fnPart.functionCall.args?.with_sound),
+        with_sound: Boolean(rawArgs.with_sound),
+        start_seconds: Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0,
+        duration_seconds:
+          rawArgs.duration_seconds !== null &&
+          rawArgs.duration_seconds !== undefined &&
+          Number.isFinite(parsedDuration) &&
+          parsedDuration > 0
+            ? parsedDuration
+            : null,
       },
       text: textContent,
     };
