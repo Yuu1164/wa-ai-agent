@@ -300,6 +300,24 @@ function normalizeExt(raw) {
 }
 
 /**
+ * Menghapus karakter path tidak valid serta SATU ekstensi akhir saja (menjaga titik di tengah nama file, mis. foto.v1.jpg -> foto.v1).
+ */
+function stripSingleExtension(fileName = 'file') {
+  const safeName = String(fileName || 'file')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/^\.+/, '');
+  if (!safeName) return 'file';
+  if (/\.tar\.gz$/i.test(safeName)) {
+    return safeName.slice(0, -7) || 'file';
+  }
+  if (/\.tgz$/i.test(safeName)) {
+    return safeName.slice(0, -4) || 'file';
+  }
+  return safeName.replace(/\.[^.]+$/, '') || safeName || 'file';
+}
+
+/**
  * Mengekstrak ekstensi file dari nama file dan/atau MIME type pesan WhatsApp.
  */
 function extractExtFromFileName(fileName = '', mimetype = '') {
@@ -1471,6 +1489,194 @@ async function listDirectoryFiles(dir, rootDir = dir) {
 }
 
 /**
+ * Membongkar isi buffer arsip (zip, tar, tar.gz, gz, bz2, 7z, rar, iso) ke direktori target dengan validasi keamanan path.
+ */
+async function unpackArchiveToDir(inputBuffer, sourceExt, unpackDir, workDir, baseName) {
+  const { has7z, hasBzip2 } = await getCliTools();
+  const src = normalizeExt(sourceExt);
+
+  if (src === 'zip') {
+    const zip = new AdmZip(inputBuffer);
+    const entries = zip.getEntries();
+    if (entries.length > MAX_ARCHIVE_ENTRIES) {
+      throw new ConversionError(`Arsip berisi terlalu banyak file (maksimal ${MAX_ARCHIVE_ENTRIES}).`);
+    }
+    let totalBytes = 0;
+    for (const entry of entries) {
+      if (entry.isDirectory) continue;
+      totalBytes += entry.header.size || 0;
+      if (totalBytes > MAX_ARCHIVE_UNPACK_BYTES) {
+        throw new ConversionError('Ukuran hasil ekstraksi arsip melebihi batas aman 50 MB.');
+      }
+      const destPath = assertSafeArchiveEntryPath(unpackDir, entry.entryName);
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
+      await fs.writeFile(destPath, entry.getData());
+    }
+  } else if (src === 'tar' || src === 'tar.gz') {
+    const inArchivePath = path.join(workDir, `in.${src}`);
+    await fs.writeFile(inArchivePath, inputBuffer);
+    let entryCount = 0;
+    let totalBytes = 0;
+    await tar.t({
+      file: inArchivePath,
+      onReadEntry: (entry) => {
+        entryCount++;
+        totalBytes += entry.size || 0;
+        if (entryCount > MAX_ARCHIVE_ENTRIES) {
+          throw new ConversionError(`Arsip berisi terlalu banyak file (maksimal ${MAX_ARCHIVE_ENTRIES}).`);
+        }
+        if (totalBytes > MAX_ARCHIVE_UNPACK_BYTES) {
+          throw new ConversionError('Ukuran hasil ekstraksi arsip melebihi batas aman 50 MB.');
+        }
+        if (entry.path === '.' || entry.path === './') return;
+        assertSafeArchiveEntryPath(unpackDir, entry.path);
+      },
+    });
+    await tar.x({ file: inArchivePath, cwd: unpackDir });
+  } else if (src === 'gz') {
+    const raw = await gunzipAsync(inputBuffer, { maxOutputLength: MAX_ARCHIVE_UNPACK_BYTES });
+    await fs.writeFile(path.join(unpackDir, stripSingleExtension(baseName) || 'data'), raw);
+  } else if (src === 'bz2') {
+    if (!hasBzip2 && !has7z) {
+      throw new ConversionError('Ekstraksi .bz2 membutuhkan utilitas bzip2/7z di container Docker/Linux.');
+    }
+    const clean = stripSingleExtension(baseName) || 'file';
+    const inBz2 = path.join(workDir, `${clean}.bz2`);
+    await fs.writeFile(inBz2, inputBuffer);
+    if (has7z) {
+      await runCommand('7z', ['x', '-y', `-o${unpackDir}`, inBz2]);
+    } else {
+      await runCommand('bzip2', ['-d', '-k', inBz2]);
+      await fs.rename(path.join(workDir, clean), path.join(unpackDir, clean));
+    }
+  } else if (['7z', 'rar', 'iso'].includes(src)) {
+    if (!has7z) {
+      throw new ConversionError(
+        `Ekstraksi .${src} membutuhkan utilitas p7zip-full (7z) di container Docker/Linux.`
+      );
+    }
+    const inPath = path.join(workDir, `in.${src}`);
+    await fs.writeFile(inPath, inputBuffer);
+    await runCommand('7z', ['x', '-y', `-o${unpackDir}`, inPath]);
+  } else {
+    throw new ConversionError(`Format arsip .${src} belum didukung untuk ekstraksi.`);
+  }
+
+  return { has7z, hasBzip2 };
+}
+
+/**
+ * Mengekstrak isi arsip (zip, tar, tar.gz, gz, 7z, rar, bz2, iso) ke folder virtual sesuai nama file arsip.
+ */
+async function extractArchiveBuffer(
+  inputBuffer,
+  {
+    sourceExt,
+    archiveName = 'archive',
+    maxReturnFiles = 15,
+    maxSingleFileBytes = 15 * 1024 * 1024,
+  } = {}
+) {
+  const src = normalizeExt(sourceExt || extractExtFromFileName(archiveName));
+  if (!['zip', 'tar', 'gz', 'tar.gz', '7z', 'bz2', 'rar', 'iso'].includes(src)) {
+    throw new ConversionError(
+      `File *.${src || 'ini'}* bukan arsip yang dapat diekstrak (mendukung .zip, .tar, .gz, .tar.gz, serta .7z/.rar/.bz2/.iso jika 7z tersedia).`
+    );
+  }
+
+  const folderName = stripSingleExtension(archiveName || 'archive') || 'archive';
+  const uid = crypto.randomBytes(8).toString('hex');
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), `extract_${uid}_`));
+  const unpackDir = path.join(workDir, folderName);
+  await fs.mkdir(unpackDir, { recursive: true });
+
+  try {
+    await unpackArchiveToDir(inputBuffer, src, unpackDir, workDir, folderName);
+
+    const allFiles = await listDirectoryFiles(unpackDir);
+    const cleaned = allFiles.filter((f) => {
+      const lower = f.rel.toLowerCase();
+      if (lower.startsWith('__macosx/') || lower.includes('/__macosx/')) return false;
+      if (/(^|\/)\.ds_store$/i.test(f.rel) || /(^|\/)thumbs\.db$/i.test(f.rel)) return false;
+      return true;
+    });
+
+    if (cleaned.length === 0) {
+      throw new ConversionError('Arsip kosong atau hanya berisi file sistem tersembunyi.');
+    }
+
+    // Hindari folder ganda (misal tugas/tugas/file.txt -> tugas/file.txt) jika seluruh isi arsip sudah dibungkus folder bernama sama
+    const folderPrefix = `${folderName.toLowerCase()}/`;
+    const allPrefixed = cleaned.every((f) => f.rel.toLowerCase().startsWith(folderPrefix));
+
+    const normalizedEntries = cleaned.map((f) => {
+      const rel = allPrefixed ? f.rel.slice(folderPrefix.length) : f.rel;
+      return {
+        full: f.full,
+        relativePath: rel,
+        folderRelativePath: `${folderName}/${rel}`,
+        fileName: path.basename(rel),
+      };
+    });
+
+    const treeLines = [`📂 ${folderName}/`];
+    const files = [];
+    let skippedOversizedCount = 0;
+    let truncatedCount = 0;
+    let totalExtractedBytes = 0;
+
+    for (let i = 0; i < normalizedEntries.length; i++) {
+      const item = normalizedEntries[i];
+      const st = await fs.stat(item.full);
+      totalExtractedBytes += st.size;
+
+      if (i < 40) {
+        const sizeLabel =
+          st.size >= 1024 * 1024
+            ? `${(st.size / (1024 * 1024)).toFixed(1)} MB`
+            : `${Math.max(1, Math.round(st.size / 1024))} KB`;
+        treeLines.push(`  • ${item.relativePath} (${sizeLabel})`);
+      } else if (i === 40) {
+        treeLines.push(`  ... dan ${normalizedEntries.length - 40} file lainnya`);
+      }
+
+      if (st.size > maxSingleFileBytes) {
+        skippedOversizedCount++;
+        continue;
+      }
+
+      if (files.length >= maxReturnFiles) {
+        truncatedCount++;
+        continue;
+      }
+
+      const buf = await fs.readFile(item.full);
+      const ext = extractExtFromFileName(item.fileName);
+      files.push({
+        fileName: item.fileName,
+        relativePath: item.relativePath,
+        folderRelativePath: item.folderRelativePath,
+        buffer: buf,
+        mimetype: MIME_MAP[ext] || 'application/octet-stream',
+        size: buf.length,
+      });
+    }
+
+    return {
+      folderName,
+      totalFiles: normalizedEntries.length,
+      totalBytes: totalExtractedBytes,
+      treeText: treeLines.join('\n'),
+      files,
+      truncatedCount,
+      skippedOversizedCount,
+    };
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
  * Mengompresi file non-arsip ke arsip, atau mengonversi arsip antar format (zip, tar, gz, tar.gz, 7z, bz2).
  */
 async function convertArchive(inputBuffer, sourceExt, targetExt, baseName) {
@@ -1484,77 +1690,13 @@ async function convertArchive(inputBuffer, sourceExt, targetExt, baseName) {
   try {
     if (!isSourceArchive) {
       // Kompresi file tunggal langsung ke arsip tujuan
-      const singleFileName = `${baseName || 'file'}.${sourceExt}`;
+      const singleFileName = `${stripSingleExtension(baseName) || 'file'}.${sourceExt}`;
       const singleFilePath = path.join(unpackDir, singleFileName);
       await fs.writeFile(singleFilePath, inputBuffer);
       return await packDirectoryToArchive(unpackDir, targetExt, workDir, baseName, { has7z, hasBzip2 });
     }
 
-    // Bongkar arsip sumber secara aman dengan batas entri & total byte
-    if (sourceExt === 'zip') {
-      const zip = new AdmZip(inputBuffer);
-      const entries = zip.getEntries();
-      if (entries.length > MAX_ARCHIVE_ENTRIES) {
-        throw new ConversionError(`Arsip berisi terlalu banyak file (maksimal ${MAX_ARCHIVE_ENTRIES}).`);
-      }
-      let totalBytes = 0;
-      for (const entry of entries) {
-        if (entry.isDirectory) continue;
-        totalBytes += entry.header.size || 0;
-        if (totalBytes > MAX_ARCHIVE_UNPACK_BYTES) {
-          throw new ConversionError('Ukuran hasil ekstraksi arsip melebihi batas aman 50 MB.');
-        }
-        const destPath = assertSafeArchiveEntryPath(unpackDir, entry.entryName);
-        await fs.mkdir(path.dirname(destPath), { recursive: true });
-        await fs.writeFile(destPath, entry.getData());
-      }
-    } else if (sourceExt === 'tar' || sourceExt === 'tar.gz') {
-      const inArchivePath = path.join(workDir, `in.${sourceExt}`);
-      await fs.writeFile(inArchivePath, inputBuffer);
-      let entryCount = 0;
-      let totalBytes = 0;
-      await tar.t({
-        file: inArchivePath,
-        onReadEntry: (entry) => {
-          entryCount++;
-          totalBytes += entry.size || 0;
-          if (entryCount > MAX_ARCHIVE_ENTRIES) {
-            throw new ConversionError(`Arsip berisi terlalu banyak file (maksimal ${MAX_ARCHIVE_ENTRIES}).`);
-          }
-          if (totalBytes > MAX_ARCHIVE_UNPACK_BYTES) {
-            throw new ConversionError('Ukuran hasil ekstraksi arsip melebihi batas aman 50 MB.');
-          }
-          if (entry.path === '.' || entry.path === './') return;
-          assertSafeArchiveEntryPath(unpackDir, entry.path);
-        },
-      });
-      await tar.x({ file: inArchivePath, cwd: unpackDir });
-    } else if (sourceExt === 'gz') {
-      const raw = await gunzipAsync(inputBuffer, { maxOutputLength: MAX_ARCHIVE_UNPACK_BYTES });
-      await fs.writeFile(path.join(unpackDir, baseName || 'data'), raw);
-    } else if (sourceExt === 'bz2') {
-      if (!hasBzip2 && !has7z) {
-        throw new ConversionError('Ekstraksi .bz2 membutuhkan utilitas bzip2/7z di container Docker/Linux.');
-      }
-      const inBz2 = path.join(workDir, `${baseName || 'file'}.bz2`);
-      await fs.writeFile(inBz2, inputBuffer);
-      if (has7z) {
-        await runCommand('7z', ['x', '-y', `-o${unpackDir}`, inBz2]);
-      } else {
-        await runCommand('bzip2', ['-d', '-k', inBz2]);
-        await fs.rename(path.join(workDir, baseName || 'file'), path.join(unpackDir, baseName || 'file'));
-      }
-    } else if (['7z', 'rar', 'iso'].includes(sourceExt)) {
-      if (!has7z) {
-        throw new ConversionError(
-          `Ekstraksi .${sourceExt} membutuhkan utilitas p7zip-full (7z) di container Docker/Linux.`
-        );
-      }
-      const inPath = path.join(workDir, `in.${sourceExt}`);
-      await fs.writeFile(inPath, inputBuffer);
-      await runCommand('7z', ['x', '-y', `-o${unpackDir}`, inPath]);
-    }
-
+    await unpackArchiveToDir(inputBuffer, sourceExt, unpackDir, workDir, baseName);
     return await packDirectoryToArchive(unpackDir, targetExt, workDir, baseName, { has7z, hasBzip2 });
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
@@ -1917,7 +2059,20 @@ async function convertFileBuffer(inputBuffer, { sourceExt, targetExt, baseName =
     outBuffer = await convertDocumentOrCode(inputBuffer, src, dst, baseName);
   }
 
-  const cleanBase = (baseName || 'file').replace(/\.tar\.gz$/i, '').replace(/\.[^.]+$/, '') || 'file';
+  const safeBaseInput = String(baseName || 'file')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  let srcSuffixRegex;
+  if (src === 'tar.gz') {
+    srcSuffixRegex = /\.(?:tar\.gz|tgz)$/i;
+  } else if (src === 'jpg' || src === 'jpeg') {
+    srcSuffixRegex = /\.(?:jpe?g)$/i;
+  } else if (src === 'tif' || src === 'tiff') {
+    srcSuffixRegex = /\.(?:tiff?)$/i;
+  } else {
+    srcSuffixRegex = new RegExp(`\\.${src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  }
+  const cleanBase = safeBaseInput.replace(srcSuffixRegex, '').replace(/^\.+/, '') || 'file';
   const fileName = `${cleanBase}.${dst}`;
   const mimetype = MIME_MAP[dst] || 'application/octet-stream';
 
@@ -1951,9 +2106,12 @@ function getSupportedFormatsSummary() {
 
 export {
   ConversionError,
+  MIME_MAP,
   normalizeExt,
+  stripSingleExtension,
   extractExtFromFileName,
   getFormatProfile,
   convertFileBuffer,
+  extractArchiveBuffer,
   getSupportedFormatsSummary,
 };

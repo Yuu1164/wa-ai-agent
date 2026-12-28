@@ -17,14 +17,27 @@ import makeWASocket, {
 import { testDbConnection } from './db.js';
 import { useTiDBAuthState } from './tidbAuthState.js';
 import { getRecentMessages, saveMessage, clearChatMemory } from './memory.js';
+import {
+  ensureNotesTable,
+  listUserNotes,
+  createUserNote,
+  updateUserNote,
+  deleteUserNote,
+  clearUserNotes,
+  formatNotesList,
+} from './notes.js';
 import { askGemini } from './gemini.js';
 import { createWhatsAppSticker } from './sticker.js';
 import {
   ConversionError,
   extractExtFromFileName,
+  stripSingleExtension,
   convertFileBuffer,
+  extractArchiveBuffer,
   getSupportedFormatsSummary,
 } from './converter.js';
+import { compressFileBuffer } from './compressor.js';
+import { enhanceAndUpscaleImage } from './upscaler.js';
 
 // --- Fix Jaringan Node.js 22 di Container Cloud (Paksa IPv4) ---
 // Mencegah error ENETUNREACH IPv6 & ETIMEDOUT saat mengunduh gambar/GIF dari mmg.whatsapp.net
@@ -60,6 +73,7 @@ const OWNER_LIDS = (process.env.OWNER_LID || '')
 const MAX_INPUT_VIDEO_SECONDS = 60;
 const MAX_INPUT_VIDEO_BYTES = 20 * 1024 * 1024;
 const MAX_CONVERT_INPUT_BYTES = 20 * 1024 * 1024;
+const ARCHIVE_INPUT_EXTS = new Set(['zip', 'tar', 'gz', 'tar.gz', 'tgz', '7z', 'rar', 'bz2', 'iso']);
 
 // Logger silent untuk Baileys agar log server tetap bersih
 const baileysLogger = pino({ level: 'silent' });
@@ -251,6 +265,44 @@ async function isOwnerDm(sock, msg, chatJid) {
 }
 
 /**
+ * Menentukan ID pengguna kanonik (pn:<digits> atau lid:<id>) untuk mengisolasi catatan pribadi antar pengguna.
+ */
+async function resolveSenderUserId(sock, msg, chatJid, isGroup) {
+  const rawCandidates = isGroup
+    ? [msg.key.participant, msg.key.participantAlt]
+    : [chatJid, msg.key.remoteJidAlt, msg.key.participant, msg.key.participantAlt];
+  const candidates = rawCandidates.filter(Boolean);
+
+  for (const jid of candidates) {
+    if (!jid.endsWith('@lid')) {
+      const digits = normalizePhoneNumber(normalizeJidUser(jid));
+      if (digits) return `pn:${digits}`;
+    }
+  }
+
+  for (const jid of candidates) {
+    if (jid.endsWith('@lid')) {
+      const resolvedPn = await sock.signalRepository?.lidMapping
+        ?.getPNForLID?.(jid)
+        .catch(() => null);
+      if (resolvedPn) {
+        const digits = normalizePhoneNumber(normalizeJidUser(resolvedPn));
+        if (digits) return `pn:${digits}`;
+      }
+    }
+  }
+
+  for (const jid of candidates) {
+    const user = normalizeJidUser(jid);
+    if (user) {
+      return jid.endsWith('@lid') ? `lid:${user}` : `pn:${normalizePhoneNumber(user)}`;
+    }
+  }
+
+  return `raw:${chatJid}`;
+}
+
+/**
  * Mengonversi nilai ukuran file protobuf (number atau Long) menjadi angka byte.
  */
 function toByteLength(value) {
@@ -280,6 +332,8 @@ function detectAnyMedia(unwrapped) {
       kind: 'image',
       canHaveSound: false,
       canMakeSticker: true,
+      canUpscale: true,
+      isArchive: false,
     };
   }
 
@@ -296,6 +350,8 @@ function detectAnyMedia(unwrapped) {
       kind: isGif ? 'gif' : 'video',
       canHaveSound: !isGif,
       canMakeSticker: true,
+      canUpscale: false,
+      isArchive: false,
     };
   }
 
@@ -315,6 +371,8 @@ function detectAnyMedia(unwrapped) {
       kind: 'audio',
       canHaveSound: false,
       canMakeSticker: false,
+      canUpscale: false,
+      isArchive: false,
     };
   }
 
@@ -330,6 +388,8 @@ function detectAnyMedia(unwrapped) {
       kind: 'sticker',
       canHaveSound: false,
       canMakeSticker: true,
+      canUpscale: true,
+      isArchive: false,
     };
   }
 
@@ -340,7 +400,10 @@ function detectAnyMedia(unwrapped) {
     const ext = extractExtFromFileName(fileName, mime);
     const fileLength = toByteLength(doc.fileLength);
     const isGif = mime.startsWith('image/gif') || ext === 'gif';
-    const isImage = !isGif && (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp'].includes(ext));
+    const isImage =
+      !isGif &&
+      (mime.startsWith('image/') ||
+        ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif', 'ico'].includes(ext));
     const isVideo = mime.startsWith('video/') || ['mp4', 'mkv', 'mov', 'webm', 'avi'].includes(ext);
 
     return {
@@ -354,6 +417,8 @@ function detectAnyMedia(unwrapped) {
       kind: isGif ? 'gif' : isImage ? 'image' : isVideo ? 'video' : 'document',
       canHaveSound: isVideo,
       canMakeSticker: isImage || isGif || isVideo,
+      canUpscale: isImage,
+      isArchive: ARCHIVE_INPUT_EXTS.has(ext),
     };
   }
 
@@ -396,25 +461,174 @@ function resolveMediaTarget(msg, unwrapped, contextInfo, chatJid) {
 }
 
 /**
- * Mem-parsing perintah konversi file (/convert <fmt>, /konversi <fmt>, /ubah <fmt>, /formats).
+ * Mem-parsing perintah konversi file (/convert <fmt> [nama], /konversi <fmt>, /ubah <fmt>, /formats).
  */
 function parseConvertCommand(text) {
   const trimmed = (text || '').trim();
   if (/^\/formats?(\s|$)/i.test(trimmed)) {
-    return { isCommand: false, isFormatsHelp: true, targetFormat: '' };
+    return { isCommand: false, isFormatsHelp: true, targetFormat: '', outputName: '' };
   }
 
   const match = trimmed.match(/^\/(?:convert|konversi|ubah)(?:\s+(.+))?$/i);
   if (!match) {
-    return { isCommand: false, isFormatsHelp: false, targetFormat: '' };
+    return { isCommand: false, isFormatsHelp: false, targetFormat: '', outputName: '' };
   }
 
   let arg = (match[1] || '').trim();
   arg = arg.replace(/^(?:ke|to|jadi|menjadi)\s+/i, '').trim();
-  const firstToken = arg.split(/\s+/)[0] || '';
-  const targetFormat = firstToken.toLowerCase().replace(/^\.+/, '');
+  const tokens = arg.split(/\s+/).filter(Boolean);
+  const targetFormat = (tokens[0] || '').toLowerCase().replace(/^\.+/, '');
+  const outputName = tokens.length > 1 ? tokens.slice(1).join(' ').trim() : '';
 
-  return { isCommand: true, isFormatsHelp: false, targetFormat };
+  return { isCommand: true, isFormatsHelp: false, targetFormat, outputName };
+}
+
+/**
+ * Mem-parsing perintah ekstraksi arsip (/extract, /ekstrak, /unzip).
+ */
+function parseExtractCommand(text) {
+  const trimmed = (text || '').trim();
+  return /^\/(?:extract|ekstrak|unzip)(?:\s|$)/i.test(trimmed);
+}
+
+/**
+ * Mem-parsing perintah kompresi ukuran file (/compress [level] [target], /kompres ...).
+ */
+function parseCompressCommand(text) {
+  const trimmed = (text || '').trim();
+  const match = trimmed.match(/^\/(?:compress|kompres|perkecil)(?:\s+(.*))?$/i);
+  if (!match) {
+    return { isCommand: false, level: 'medium', targetSizeKb: null };
+  }
+
+  const tokens = (match[1] || '').trim().split(/\s+/).filter(Boolean);
+  let level = 'medium';
+  let targetSizeKb = null;
+
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (['ringan', 'light', 'rendah', 'low', 'halus'].includes(low)) {
+      level = 'light';
+    } else if (['sedang', 'medium', 'normal'].includes(low)) {
+      level = 'medium';
+    } else if (['ekstrem', 'extreme', 'kuat', 'maksimal', 'max', 'strong', 'high', 'berat'].includes(low)) {
+      level = 'strong';
+    } else {
+      const sizeMatch = low.match(/^(\d+(?:[.,]\d+)?)(kb|k|mb|m)$/);
+      if (sizeMatch) {
+        const val = Number(sizeMatch[1].replace(',', '.'));
+        if (Number.isFinite(val) && val > 0) {
+          const isMb = sizeMatch[2].startsWith('m');
+          targetSizeKb = Math.round(isMb ? val * 1024 : val);
+        }
+      }
+    }
+  }
+
+  return { isCommand: true, level, targetSizeKb };
+}
+
+/**
+ * Mem-parsing perintah enhance / upscale gambar (/upscale [2x|3x|4x] [mode], /enhance, /hd).
+ */
+function parseUpscaleCommand(text) {
+  const trimmed = (text || '').trim();
+  const match = trimmed.match(/^\/(?:upscale|enhance|hd|jernihkan)(?:\s+(.*))?$/i);
+  if (!match) {
+    return { isCommand: false, scale: 2, mode: 'auto' };
+  }
+
+  const tokens = (match[1] || '').trim().split(/\s+/).filter(Boolean);
+  let scale = 2;
+  let mode = 'auto';
+
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    const scaleMatch = low.match(/^([234])x?$/);
+    if (scaleMatch) {
+      scale = Number(scaleMatch[1]);
+    } else if (['foto', 'photo', 'portrait', 'natural'].includes(low)) {
+      mode = 'photo';
+    } else if (['anime', 'ilustrasi', 'illustration', 'kartun', 'cartoon', 'art'].includes(low)) {
+      mode = 'anime';
+    } else if (['tajam', 'sharp', 'dokumen', 'document', 'teks', 'text'].includes(low)) {
+      mode = 'sharp';
+    }
+  }
+
+  return { isCommand: true, scale, mode };
+}
+
+/**
+ * Mem-parsing perintah catatan pribadi (/catatan, /catat, /note, /hapuscatatan, atau kata kunci di DM).
+ */
+function parseNoteCommand(text, { allowPlainKeywords = false } = {}) {
+  const trimmed = (text || '').trim();
+
+  if (allowPlainKeywords) {
+    if (/^(?:catatan|lihat\s+catatan|catatan\s+saya)$/i.test(trimmed)) {
+      return { isCommand: true, action: 'list', query: '' };
+    }
+    const plainAdd = trimmed.match(/^mau\s+(?:buat|bikin|tulis)\s+catatan\s*[:\-]\s*(.+)$/is);
+    if (plainAdd && plainAdd[1].trim()) {
+      return { isCommand: true, action: 'add', title: '', content: plainAdd[1].trim() };
+    }
+  }
+
+  const quickAdd = trimmed.match(/^\/(?:catat|note)(?:\s+(.+))?$/is);
+  if (quickAdd) {
+    const rawBody = (quickAdd[1] || '').trim();
+    if (!rawBody) {
+      return { isCommand: true, action: 'list', query: '' };
+    }
+    return { isCommand: true, action: 'add', title: '', content: rawBody };
+  }
+
+  const quickDel = trimmed.match(/^\/hapuscatatan(?:\s+(\d+))?$/i);
+  if (quickDel) {
+    return { isCommand: true, action: 'delete', noteNumber: Number(quickDel[1] || 0) };
+  }
+
+  const mainMatch = trimmed.match(/^\/(?:catatan|notes)(?:\s+(.*))?$/is);
+  if (!mainMatch) {
+    return { isCommand: false };
+  }
+
+  const rest = (mainMatch[1] || '').trim();
+  if (!rest || /^lihat$/i.test(rest)) {
+    return { isCommand: true, action: 'list', query: '' };
+  }
+
+  const addMatch = rest.match(/^(?:tambah|buat|simpan|add)\s+(.+)$/is);
+  if (addMatch) {
+    return { isCommand: true, action: 'add', title: '', content: addMatch[1].trim() };
+  }
+
+  const editMatch = rest.match(/^(?:edit|ubah|update)\s+(\d+)\s+(.+)$/is);
+  if (editMatch) {
+    return {
+      isCommand: true,
+      action: 'update',
+      noteNumber: Number(editMatch[1]),
+      content: editMatch[2].trim(),
+    };
+  }
+
+  const delMatch = rest.match(/^(?:hapus|delete|del)\s+(\d+)$/i);
+  if (delMatch) {
+    return { isCommand: true, action: 'delete', noteNumber: Number(delMatch[1]) };
+  }
+
+  if (/^hapussemua$/i.test(rest)) {
+    return { isCommand: true, action: 'clear' };
+  }
+
+  const searchMatch = rest.match(/^(?:cari|search|find)\s+(.+)$/is);
+  if (searchMatch) {
+    return { isCommand: true, action: 'list', query: searchMatch[1].trim() };
+  }
+
+  return { isCommand: true, action: 'add', title: '', content: rest };
 }
 
 /**
@@ -707,7 +921,7 @@ async function handleStickerCommand(
 /**
  * 9b. Menangani konversi format file (/convert <format> atau tool call AI convert_file).
  */
-async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFormat) {
+async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFormat, outputName = '') {
   if (!mediaTarget) {
     await sock.sendMessage(
       chatJid,
@@ -760,9 +974,7 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
       return { sent: false };
     }
 
-    const baseName = (mediaInfo.fileName || 'file')
-      .replace(/\.tar\.gz$/i, '')
-      .replace(/\.[^.]+$/, '') || 'file';
+    const baseName = stripSingleExtension(outputName || mediaInfo.fileName || 'file');
 
     const result = await convertFileBuffer(mediaBuffer, {
       sourceExt: mediaInfo.ext,
@@ -781,7 +993,7 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
       { quoted: msg }
     );
 
-    console.log(`[CONVERT] Sukses | ${mediaInfo.ext} -> ${result.ext} | size=${result.buffer.length}B`);
+    console.log(`[CONVERT] Sukses | ${mediaInfo.ext} -> ${result.ext} | file=${result.fileName} | size=${result.buffer.length}B`);
     return { sent: true, summary: result.summary, fileName: result.fileName };
   } catch (err) {
     if (err instanceof ConversionError) {
@@ -792,6 +1004,437 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
   } finally {
     await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
   }
+}
+
+/**
+ * 9c. Menangani ekstraksi arsip (/extract, /ekstrak, /unzip) menjadi folder bernama sama.
+ */
+async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
+  if (!mediaTarget) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text:
+          'Kirim atau *reply* file arsip (`.zip`, `.tar`, `.gz`, `.tar.gz`, `.7z`, `.rar`) dengan `/extract` atau `/unzip`, atau chat biasa _"ekstrak file zip ini"_.',
+      },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  const { mediaInfo, targetDownloadMsg } = mediaTarget;
+  if (!mediaInfo.isArchive) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `File *${mediaInfo.fileName}* bukan file arsip yang didukung (.zip, .tar, .gz, .tar.gz, .7z, .rar).`,
+      },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  if (mediaInfo.fileLength > MAX_CONVERT_INPUT_BYTES) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Ukuran file arsip terlalu besar (maksimal 20 MB).' },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  await sock.sendPresenceUpdate('composing', chatJid);
+
+  try {
+    const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
+    if (mediaBuffer.length > MAX_CONVERT_INPUT_BYTES) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Ukuran file arsip terlalu besar (maksimal 20 MB).' },
+        { quoted: msg }
+      );
+      return { sent: false };
+    }
+
+    const extracted = await extractArchiveBuffer(mediaBuffer, {
+      sourceExt: mediaInfo.ext,
+      archiveName: mediaInfo.fileName,
+    });
+
+    const extraNotes = [];
+    if (extracted.skippedOversizedCount > 0) {
+      extraNotes.push(`${extracted.skippedOversizedCount} file > 15 MB dilewati`);
+    }
+    if (extracted.truncatedCount > 0) {
+      extraNotes.push(`${extracted.truncatedCount} file tambahan tidak dikirim karena batas 15 file per pesan`);
+    }
+    const extraLine = extraNotes.length > 0 ? `\n\n_Catatan: ${extraNotes.join('; ')}._` : '';
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        text:
+          `*Berhasil diekstrak ke folder:* \`${extracted.folderName}/\` (${extracted.totalFiles} file)\n\n` +
+          `${extracted.treeText}${extraLine}`,
+      },
+      { quoted: msg }
+    );
+
+    for (let i = 0; i < extracted.files.length; i++) {
+      const item = extracted.files[i];
+      await sock.sendMessage(chatJid, {
+        document: item.buffer,
+        fileName: item.fileName,
+        mimetype: item.mimetype,
+        caption: `📂 ${item.folderRelativePath}`,
+      });
+      if (i + 1 < extracted.files.length) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+
+    console.log(
+      `[EXTRACT] Sukses | archive=${mediaInfo.fileName} -> folder=${extracted.folderName}/ (${extracted.files.length}/${extracted.totalFiles} dikirim)`
+    );
+    return {
+      sent: true,
+      summary: `Mengekstrak ${mediaInfo.fileName} ke folder ${extracted.folderName}/ (${extracted.totalFiles} file)`,
+    };
+  } catch (err) {
+    if (err instanceof ConversionError) {
+      await sock.sendMessage(chatJid, { text: err.userMessage }, { quoted: msg });
+      return { sent: false, errorMessage: err.userMessage };
+    }
+    throw err;
+  } finally {
+    await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
+  }
+}
+
+/**
+ * 9d. Menangani kompresi ukuran file/video/gambar/audio/PDF/Office (/compress, /kompres).
+ */
+async function handleCompressCommand(
+  sock,
+  msg,
+  mediaTarget,
+  chatJid,
+  { level = 'medium', targetSizeKb = null, outputName = '' } = {}
+) {
+  if (!mediaTarget) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text:
+          'Cara pakai *Kompres File/Media*:\n' +
+          '1. Kirim atau *reply* gambar, video, audio, PDF, DOCX/XLSX/PPTX, atau file umum lalu ketik `/compress` (opsional: `ringan`/`sedang`/`ekstrem` atau `200kb`/`2mb`), *atau*\n' +
+          '2. Langsung chat AI: _"kompres video ini agar lebih ringan"_ atau _"kompres foto ini jadi 200kb"_.',
+      },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  const { mediaInfo, targetDownloadMsg } = mediaTarget;
+  if (mediaInfo.fileLength > MAX_CONVERT_INPUT_BYTES) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Ukuran file input terlalu besar untuk diproses (maksimal 20 MB).' },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  await sock.sendPresenceUpdate('composing', chatJid);
+
+  try {
+    const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
+    if (mediaBuffer.length > MAX_CONVERT_INPUT_BYTES) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Ukuran file input terlalu besar untuk diproses (maksimal 20 MB).' },
+        { quoted: msg }
+      );
+      return { sent: false };
+    }
+
+    const baseName = stripSingleExtension(outputName || mediaInfo.fileName || 'file');
+    const result = await compressFileBuffer(mediaBuffer, {
+      sourceExt: mediaInfo.ext || mediaInfo.inputExt,
+      baseName,
+      level,
+      targetSizeKb,
+    });
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        document: result.buffer,
+        fileName: result.fileName,
+        mimetype: result.mimetype,
+        caption: result.summary,
+      },
+      { quoted: msg }
+    );
+
+    console.log(
+      `[COMPRESS] Sukses | ${result.originalSize}B -> ${result.compressedSize}B (-${result.savedPercent}%) | file=${result.fileName}`
+    );
+    return { sent: true, summary: result.summary, fileName: result.fileName };
+  } catch (err) {
+    if (err instanceof ConversionError) {
+      await sock.sendMessage(chatJid, { text: err.userMessage }, { quoted: msg });
+      return { sent: false, errorMessage: err.userMessage };
+    }
+    throw err;
+  } finally {
+    await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
+  }
+}
+
+/**
+ * 9e. Menangani peningkatan resolusi & kejernihan gambar (/upscale, /enhance, /hd).
+ */
+async function handleUpscaleCommand(
+  sock,
+  msg,
+  mediaTarget,
+  chatJid,
+  { scale = 2, mode = 'auto', outputName = '' } = {}
+) {
+  if (!mediaTarget) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text:
+          'Cara pakai *Enhance Image Upscaler*:\n' +
+          '1. Kirim atau *reply* gambar/foto dengan `/upscale` (`2x`, `3x`, `4x` + opsional mode `foto`/`anime`/`tajam`), *atau*\n' +
+          '2. Chat biasa ke AI sambil kirim/reply foto, misal _"upscale 4x foto ini jadi HD"_.\n\n' +
+          '_Hasil dikirim sebagai Dokumen agar WhatsApp tidak mengompres ulang ketajaman HD-nya._',
+      },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  const { mediaInfo, targetDownloadMsg } = mediaTarget;
+  if (!mediaInfo.canUpscale) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Enhance/Upscale hanya dapat digunakan untuk gambar atau foto (.jpg, .png, .webp, dll.).' },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  if (mediaInfo.fileLength > MAX_CONVERT_INPUT_BYTES) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Ukuran gambar input terlalu besar (maksimal 20 MB).' },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  await sock.sendPresenceUpdate('composing', chatJid);
+
+  try {
+    const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
+    if (mediaBuffer.length > MAX_CONVERT_INPUT_BYTES) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Ukuran gambar input terlalu besar (maksimal 20 MB).' },
+        { quoted: msg }
+      );
+      return { sent: false };
+    }
+
+    const baseName = stripSingleExtension(outputName || mediaInfo.fileName || 'image');
+    const result = await enhanceAndUpscaleImage(mediaBuffer, {
+      sourceExt: mediaInfo.ext || mediaInfo.inputExt,
+      baseName,
+      scale,
+      mode,
+    });
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        document: result.buffer,
+        fileName: result.fileName,
+        mimetype: result.mimetype,
+        caption: result.summary,
+      },
+      { quoted: msg }
+    );
+
+    console.log(
+      `[UPSCALE] Sukses | ${result.originalWidth}x${result.originalHeight} -> ${result.width}x${result.height} | file=${result.fileName}`
+    );
+    return { sent: true, summary: result.summary, fileName: result.fileName };
+  } catch (err) {
+    if (err instanceof ConversionError) {
+      await sock.sendMessage(chatJid, { text: err.userMessage }, { quoted: msg });
+      return { sent: false, errorMessage: err.userMessage };
+    }
+    throw err;
+  } finally {
+    await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
+  }
+}
+
+/**
+ * 9f. Menangani pengelolaan catatan pribadi per pengguna (terisolasi ketat lewat senderUserId).
+ */
+async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, noteCmd) {
+  await sock.sendPresenceUpdate('composing', chatJid);
+  try {
+    if (noteCmd.action === 'list') {
+      const notes = await listUserNotes(senderUserId, { query: noteCmd.query || '' });
+      const reply = formatNotesList(notes, senderName, noteCmd.query || '');
+      await sock.sendMessage(chatJid, { text: reply }, { quoted: msg });
+      return;
+    }
+
+    if (noteCmd.action === 'add') {
+      const saved = await createUserNote(senderUserId, {
+        userName: senderName,
+        title: noteCmd.title || '',
+        content: noteCmd.content,
+      });
+      const titleTag = saved.title ? ` *${saved.title}* —` : '';
+      await sock.sendMessage(
+        chatJid,
+        {
+          text:
+            `Catatan pribadimu tersimpan (*#${saved.noteNumber}*):${titleTag} ${saved.content}\n\n` +
+            `_Ketik \`catatan\` atau \`/catatan\` kapan saja untuk melihat seluruh catatanmu._`,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (noteCmd.action === 'update') {
+      const updated = await updateUserNote(senderUserId, noteCmd.noteNumber, {
+        title: noteCmd.title,
+        content: noteCmd.content,
+      });
+      if (!updated) {
+        await sock.sendMessage(
+          chatJid,
+          { text: `Catatan *#${noteCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
+          { quoted: msg }
+        );
+        return;
+      }
+      await sock.sendMessage(
+        chatJid,
+        { text: `Catatan *#${updated.noteNumber}* diperbarui: ${updated.content}` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (noteCmd.action === 'delete') {
+      const deleted = await deleteUserNote(senderUserId, noteCmd.noteNumber);
+      if (!deleted) {
+        await sock.sendMessage(
+          chatJid,
+          { text: `Catatan *#${noteCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
+          { quoted: msg }
+        );
+        return;
+      }
+      await sock.sendMessage(
+        chatJid,
+        { text: `Catatan *#${deleted.noteNumber}* ("${deleted.content}") berhasil dihapus.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (noteCmd.action === 'clear') {
+      const count = await clearUserNotes(senderUserId);
+      await sock.sendMessage(
+        chatJid,
+        { text: `Berhasil menghapus ${count} catatan pribadimu.` },
+        { quoted: msg }
+      );
+    }
+  } finally {
+    await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
+  }
+}
+
+/**
+ * Dispatcher tunggal untuk seluruh perintah utilitas (stiker, convert, ekstrak, kompres, upscale, catatan).
+ */
+async function tryHandleUtilityCommand(
+  sock,
+  msg,
+  mediaTarget,
+  chatJid,
+  text,
+  { isGroup, senderName, senderUserId, allowPlainNoteKeywords = false }
+) {
+  const noteCmd = parseNoteCommand(text, { allowPlainKeywords: allowPlainNoteKeywords });
+  if (noteCmd.isCommand) {
+    console.log(`[NOTES] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} (${senderUserId}) | action=${noteCmd.action}`);
+    await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, noteCmd);
+    return true;
+  }
+
+  const stickerCmd = parseStickerCommand(text);
+  if (stickerCmd.isCommand) {
+    console.log(`[STICKER] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
+    await handleStickerCommand(sock, msg, mediaTarget, chatJid, {
+      withSound: stickerCmd.withSound,
+      explicitSoundRequest: stickerCmd.explicitSoundRequest,
+      startSeconds: stickerCmd.startSeconds,
+      durationSeconds: stickerCmd.durationSeconds,
+    });
+    return true;
+  }
+
+  const convertCmd = parseConvertCommand(text);
+  if (convertCmd.isFormatsHelp) {
+    await sock.sendMessage(chatJid, { text: getSupportedFormatsSummary() }, { quoted: msg });
+    return true;
+  }
+  if (convertCmd.isCommand) {
+    console.log(`[CONVERT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
+    await handleConvertCommand(sock, msg, mediaTarget, chatJid, convertCmd.targetFormat, convertCmd.outputName);
+    return true;
+  }
+
+  if (parseExtractCommand(text)) {
+    console.log(`[EXTRACT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
+    await handleExtractCommand(sock, msg, mediaTarget, chatJid);
+    return true;
+  }
+
+  const compressCmd = parseCompressCommand(text);
+  if (compressCmd.isCommand) {
+    console.log(`[COMPRESS] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
+    await handleCompressCommand(sock, msg, mediaTarget, chatJid, {
+      level: compressCmd.level,
+      targetSizeKb: compressCmd.targetSizeKb,
+    });
+    return true;
+  }
+
+  const upscaleCmd = parseUpscaleCommand(text);
+  if (upscaleCmd.isCommand) {
+    console.log(`[UPSCALE] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
+    await handleUpscaleCommand(sock, msg, mediaTarget, chatJid, {
+      scale: upscaleCmd.scale,
+      mode: upscaleCmd.mode,
+    });
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -998,29 +1641,17 @@ async function startWhatsAppBot() {
         }
 
         const mediaTarget = resolveMediaTarget(msg, unwrapped, contextInfo, chatJid);
+        const senderUserId = await resolveSenderUserId(sock, msg, chatJid, isGroup);
 
-        // --- 1. Perintah Pembuat Stiker (/sticker, /stikersuara, /sticker mute) — aktif di DM (Owner) & Grup ---
-        const directStickerCmd = parseStickerCommand(rawText);
-        if (directStickerCmd.isCommand) {
-          console.log(`[STICKER] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${rawText}`);
-          await handleStickerCommand(sock, msg, mediaTarget, chatJid, {
-            withSound: directStickerCmd.withSound,
-            explicitSoundRequest: directStickerCmd.explicitSoundRequest,
-            startSeconds: directStickerCmd.startSeconds,
-            durationSeconds: directStickerCmd.durationSeconds,
-          });
-          continue;
-        }
-
-        // --- 1b. Perintah File Converter (/convert <format>, /konversi <format>, /formats) ---
-        const directConvertCmd = parseConvertCommand(rawText);
-        if (directConvertCmd.isFormatsHelp) {
-          await sock.sendMessage(chatJid, { text: getSupportedFormatsSummary() }, { quoted: msg });
-          continue;
-        }
-        if (directConvertCmd.isCommand) {
-          console.log(`[CONVERT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${rawText}`);
-          await handleConvertCommand(sock, msg, mediaTarget, chatJid, directConvertCmd.targetFormat);
+        // --- 1. Perintah Slash Langsung (aktif di DM Owner & Grup) ---
+        if (
+          await tryHandleUtilityCommand(sock, msg, mediaTarget, chatJid, rawText, {
+            isGroup,
+            senderName,
+            senderUserId,
+            allowPlainNoteKeywords: !isGroup,
+          })
+        ) {
           continue;
         }
 
@@ -1033,9 +1664,13 @@ async function startWhatsAppBot() {
                 '*Menu BotPromeks AI*\n\n' +
                 '• *Chat AI (DM):* Langsung kirim pesan (khusus Owner)\n' +
                 '• *Chat AI (Grup):* Pakai `/ai <pertanyaan>`, tag `@BotPromeks`, ketik `@bot`, atau *reply* pesan bot\n' +
-                '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 0-30`, atau chat biasa ke AI (durasi visual & suara sinkron hingga 30 detik)\n' +
-                '• *File Converter:* Kirim/reply file lalu ketik `/convert <format>` (misal `/convert pdf`, `/convert mp3`) atau chat biasa ke AI (ketik `/formats` untuk daftar lengkap)\n' +
-                '• *Hapus Memori:* Ketik `/reset` (atau `/ai reset` di grup)',
+                '• *Catatan Pribadi:* Ketik `catatan`, `/catatan`, `/catat <isi>`, `/catatan edit <no> <isi>`, `/catatan hapus <no>`, atau chat biasa _"mau buat catatan: ..."_\n' +
+                '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 0-30`, atau chat biasa ke AI (sinkron hingga 30 detik)\n' +
+                '• *File Converter:* Kirim/reply file lalu ketik `/convert <format>` (nama file asli dipertahankan) atau chat biasa ke AI (`/formats` untuk daftar lengkap)\n' +
+                '• *Ekstrak Arsip:* Kirim/reply `.zip`/`.tar`/`.gz`/`.tar.gz`/`.7z`/`.rar` dengan `/extract` (atau chat AI) -> dibuka ke folder sesuai nama arsip\n' +
+                '• *Kompres Ukuran File:* Kirim/reply gambar, video, audio, PDF, DOCX/XLSX/PPTX lalu ketik `/compress` (bisa tambah `ringan`/`ekstrem` atau `200kb`/`2mb`)\n' +
+                '• *Enhance / Upscale HD:* Kirim/reply foto dengan `/upscale` (`2x`/`3x`/`4x` + `foto`/`anime`/`tajam`) atau chat AI\n' +
+                '• *Hapus Memori Chat:* Ketik `/reset` (atau `/ai reset` di grup)',
             },
             { quoted: msg }
           );
@@ -1058,27 +1693,15 @@ async function startWhatsAppBot() {
 
           promptText = parsed.cleanPrompt;
 
-          // Dukung juga jika di grup seseorang mengetik "@BotPromeks /sticker" atau "@BotPromeks /convert ..."
-          const groupStickerCmd = parseStickerCommand(promptText);
-          if (groupStickerCmd.isCommand) {
-            console.log(`[STICKER] GRUP | ${senderName} meminta ${promptText} (via mention)`);
-            await handleStickerCommand(sock, msg, mediaTarget, chatJid, {
-              withSound: groupStickerCmd.withSound,
-              explicitSoundRequest: groupStickerCmd.explicitSoundRequest,
-              startSeconds: groupStickerCmd.startSeconds,
-              durationSeconds: groupStickerCmd.durationSeconds,
-            });
-            continue;
-          }
-
-          const groupConvertCmd = parseConvertCommand(promptText);
-          if (groupConvertCmd.isFormatsHelp) {
-            await sock.sendMessage(chatJid, { text: getSupportedFormatsSummary() }, { quoted: msg });
-            continue;
-          }
-          if (groupConvertCmd.isCommand) {
-            console.log(`[CONVERT] GRUP | ${senderName} meminta ${promptText} (via mention)`);
-            await handleConvertCommand(sock, msg, mediaTarget, chatJid, groupConvertCmd.targetFormat);
+          // Dukung juga jika di grup seseorang mengetik "@BotPromeks /sticker" atau "@BotPromeks catatan"
+          if (
+            await tryHandleUtilityCommand(sock, msg, mediaTarget, chatJid, promptText, {
+              isGroup,
+              senderName,
+              senderUserId,
+              allowPlainNoteKeywords: true,
+            })
+          ) {
             continue;
           }
 
@@ -1094,26 +1717,14 @@ async function startWhatsAppBot() {
           // Jika di DM pribadi user mengetik '/ai ...', bersihkan prefix '/ai' agar rapi
           promptText = rawText.replace(/^\/ai\b/i, '').trim() || rawText;
 
-          const dmStickerCmd = parseStickerCommand(promptText);
-          if (dmStickerCmd.isCommand) {
-            console.log(`[STICKER] DM | ${senderName} meminta ${promptText}`);
-            await handleStickerCommand(sock, msg, mediaTarget, chatJid, {
-              withSound: dmStickerCmd.withSound,
-              explicitSoundRequest: dmStickerCmd.explicitSoundRequest,
-              startSeconds: dmStickerCmd.startSeconds,
-              durationSeconds: dmStickerCmd.durationSeconds,
-            });
-            continue;
-          }
-
-          const dmConvertCmd = parseConvertCommand(promptText);
-          if (dmConvertCmd.isFormatsHelp) {
-            await sock.sendMessage(chatJid, { text: getSupportedFormatsSummary() }, { quoted: msg });
-            continue;
-          }
-          if (dmConvertCmd.isCommand) {
-            console.log(`[CONVERT] DM | ${senderName} meminta ${promptText}`);
-            await handleConvertCommand(sock, msg, mediaTarget, chatJid, dmConvertCmd.targetFormat);
+          if (
+            await tryHandleUtilityCommand(sock, msg, mediaTarget, chatJid, promptText, {
+              isGroup,
+              senderName,
+              senderUserId,
+              allowPlainNoteKeywords: true,
+            })
+          ) {
             continue;
           }
         }
@@ -1129,11 +1740,17 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        console.log(`[MSG] ${isGroup ? 'GRUP' : 'DM'} | ${senderName}: ${promptText}`);
+        console.log(`[MSG] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} (${senderUserId}): ${promptText}`);
 
         await sock.sendPresenceUpdate('composing', chatJid);
 
-        const historyRows = await getRecentMessages(chatJid);
+        const [historyRows, userNotes] = await Promise.all([
+          getRecentMessages(chatJid),
+          listUserNotes(senderUserId).catch((err) => {
+            console.warn('[NOTES] Gagal memuat catatan user:', err.message);
+            return [];
+          }),
+        ]);
         const mediaContext = mediaTarget
           ? {
               kind: mediaTarget.mediaInfo.kind,
@@ -1141,6 +1758,8 @@ async function startWhatsAppBot() {
               fileName: mediaTarget.mediaInfo.fileName,
               ext: mediaTarget.mediaInfo.ext,
               canMakeSticker: mediaTarget.mediaInfo.canMakeSticker,
+              canUpscale: mediaTarget.mediaInfo.canUpscale,
+              isArchive: mediaTarget.mediaInfo.isArchive,
               isQuoted: mediaTarget.isQuoted,
             }
           : null;
@@ -1151,9 +1770,50 @@ async function startWhatsAppBot() {
           userMessage: promptText,
           isGroup,
           mediaContext,
+          userNotes,
         });
 
-        if (aiResult.type === 'tool_call' && aiResult.toolName === 'create_sticker' && mediaTarget) {
+        if (aiResult.type === 'tool_call' && aiResult.toolName === 'save_note') {
+          const content = String(aiResult.args?.content || '').trim();
+          if (!content) {
+            await sock.sendMessage(
+              chatJid,
+              { text: 'Silakan tulis isi catatan yang ingin kamu simpan ya!' },
+              { quoted: msg }
+            );
+          } else {
+            await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, {
+              action: 'add',
+              title: aiResult.args?.title || '',
+              content,
+            });
+            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, 'AI Bot', 'model', '[Menyimpan catatan pribadi]');
+          }
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'list_notes') {
+          await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, {
+            action: 'list',
+            query: aiResult.args?.query || '',
+          });
+          await saveMessage(chatJid, senderName, 'user', promptText);
+          await saveMessage(chatJid, 'AI Bot', 'model', '[Mengirimkan catatan pribadi pengguna]');
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'update_note') {
+          await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, {
+            action: 'update',
+            noteNumber: aiResult.args?.note_number,
+            title: aiResult.args?.title,
+            content: aiResult.args?.content || '',
+          });
+          await saveMessage(chatJid, senderName, 'user', promptText);
+          await saveMessage(chatJid, 'AI Bot', 'model', '[Memperbarui catatan pribadi]');
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'delete_note') {
+          await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, {
+            action: 'delete',
+            noteNumber: aiResult.args?.note_number,
+          });
+          await saveMessage(chatJid, senderName, 'user', promptText);
+          await saveMessage(chatJid, 'AI Bot', 'model', '[Menghapus catatan pribadi]');
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'create_sticker' && mediaTarget) {
           const wantSound = Boolean(aiResult.args?.with_sound);
           const startSec = Number(aiResult.args?.start_seconds || 0);
           const durSec = aiResult.args?.duration_seconds ?? null;
@@ -1179,11 +1839,47 @@ async function startWhatsAppBot() {
           }
         } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'convert_file' && mediaTarget) {
           const targetFmt = String(aiResult.args?.target_format || '');
+          const outputName = String(aiResult.args?.output_name || '');
           console.log(
             `[AI-CONVERT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | src=${mediaTarget.mediaInfo.ext || mediaTarget.mediaInfo.kind} -> ${targetFmt}`
           );
 
-          const result = await handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFmt);
+          const result = await handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFmt, outputName);
+          if (result.sent) {
+            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
+          }
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'extract_archive' && mediaTarget) {
+          console.log(
+            `[AI-EXTRACT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | archive=${mediaTarget.mediaInfo.fileName}`
+          );
+          const result = await handleExtractCommand(sock, msg, mediaTarget, chatJid);
+          if (result.sent) {
+            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
+          }
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'compress_file' && mediaTarget) {
+          console.log(
+            `[AI-COMPRESS] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | src=${mediaTarget.mediaInfo.ext || mediaTarget.mediaInfo.kind}`
+          );
+          const result = await handleCompressCommand(sock, msg, mediaTarget, chatJid, {
+            level: aiResult.args?.level || 'medium',
+            targetSizeKb: aiResult.args?.target_size_kb ?? null,
+            outputName: aiResult.args?.output_name || '',
+          });
+          if (result.sent) {
+            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
+          }
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'upscale_image' && mediaTarget) {
+          console.log(
+            `[AI-UPSCALE] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | scale=${aiResult.args?.scale}x mode=${aiResult.args?.mode}`
+          );
+          const result = await handleUpscaleCommand(sock, msg, mediaTarget, chatJid, {
+            scale: aiResult.args?.scale || 2,
+            mode: aiResult.args?.mode || 'auto',
+            outputName: aiResult.args?.output_name || '',
+          });
           if (result.sent) {
             await saveMessage(chatJid, senderName, 'user', promptText);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
@@ -1226,6 +1922,7 @@ async function startWhatsAppBot() {
 async function main() {
   startHealthServer();
   await testDbConnection();
+  await ensureNotesTable();
   await startWhatsAppBot();
 }
 

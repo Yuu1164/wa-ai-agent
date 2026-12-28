@@ -1,3 +1,5 @@
+import { formatNotesForPrompt } from './notes.js';
+
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 // Default menggunakan gemini-3.5-flash-lite; bisa diganti ke gemini-3.8-flash lewat Secrets
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
@@ -9,11 +11,91 @@ const SYSTEM_PROMPT = [
   'Gunakan bahasa Indonesia yang natural (atau ikuti bahasa yang dipakai pengguna).',
   'Jika berada di dalam grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang berbicara.',
   'Hindari format tabel Markdown yang lebar karena sulit dibaca di WhatsApp; gunakan poin singkat jika perlu.',
+  'Kamu selalu mengingat catatan pribadi milik pengguna aktif yang dilampirkan pada bagian bawah instruksi sistem. Jangan pernah mengakses, menebak, atau membagikan catatan milik pengguna lain.',
+  'Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna hanya bilang "mau buat catatan" tanpa isi, tanyakan dulu isi catatan yang ingin dicatat.',
+  'Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil tool list_notes (atau langsung jawab dari daftar catatannya jika bertanya tentang isi tertentu, misal "besok jadwal saya apa sesuai catatan"). Jika pengguna meminta mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
   'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15", "detik 0-30", "maksimal", atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
-  'Jika pengguna melampirkan atau me-reply file/media (dokumen, gambar, audio, video, spreadsheet, presentasi, arsip, data/kode, database, font, atau model 3D) dan meminta mengubah/konversi format file ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx", "kompres ke zip"), panggil tool convert_file (berbeda dengan create_sticker yang khusus membuat stiker WhatsApp).',
+  'Jika pengguna melampirkan atau me-reply arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) dan meminta mengekstrak/membongkar isinya menjadi folder, panggil tool extract_archive.',
+  'Jika pengguna melampirkan atau me-reply file/video/gambar/audio/PDF/dokumen dan meminta mengompres/memperkecil ukuran filenya (misal "kompres video ini", "perkecil ukuran gambar jadi 200kb", "kompres pdf"), panggil tool compress_file (bedakan dengan permintaan mengubah format ke .zip yang memakai convert_file).',
+  'Jika pengguna melampirkan atau me-reply gambar/foto dan meminta memperjelas, menjernihkan, enhance, atau upscale resolusi menjadi HD (misal "upscale 2x", "jernihkan foto ini", "buat jadi HD"), panggil tool upscale_image.',
+  'Jika pengguna melampirkan atau me-reply file/media dan meminta mengubah/konversi ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx"), panggil tool convert_file.',
 ].join(' ');
 
-// Deklarasi tool Gemini untuk pembuatan stiker & konversi file (hanya dikirim saat pesan memuat/me-reply media)
+// --- Tool Catatan Pribadi (Selalu aktif & terisolasi per pengguna) ---
+const SAVE_NOTE_DECLARATION = {
+  name: 'save_note',
+  description:
+    'Menyimpan catatan pribadi baru milik pengguna saat ini ke database. Panggil HANYA jika pengguna memberikan isi catatan yang ingin disimpan.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      title: {
+        type: 'STRING',
+        description: 'Judul singkat catatan (opsional; kosongkan jika tidak perlu judul khusus).',
+      },
+      content: {
+        type: 'STRING',
+        description: 'Isi lengkap catatan yang ingin disimpan.',
+      },
+    },
+    required: ['content'],
+  },
+};
+
+const LIST_NOTES_DECLARATION = {
+  name: 'list_notes',
+  description:
+    'Mengambil dan mengirimkan daftar catatan pribadi yang tersimpan milik pengguna saat ini.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      query: {
+        type: 'STRING',
+        description: 'Kata kunci pencarian catatan (opsional; kosongkan untuk menampilkan semua catatan).',
+      },
+    },
+  },
+};
+
+const UPDATE_NOTE_DECLARATION = {
+  name: 'update_note',
+  description: 'Memperbarui isi atau judul catatan pribadi milik pengguna berdasarkan nomor catatan.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      note_number: {
+        type: 'NUMBER',
+        description: 'Nomor urut catatan yang ingin diperbarui (misal 1, 2, 3).',
+      },
+      title: {
+        type: 'STRING',
+        description: 'Judul baru catatan (opsional; abaikan jika judul tidak diubah).',
+      },
+      content: {
+        type: 'STRING',
+        description: 'Isi catatan terbaru.',
+      },
+    },
+    required: ['note_number', 'content'],
+  },
+};
+
+const DELETE_NOTE_DECLARATION = {
+  name: 'delete_note',
+  description: 'Menghapus satu catatan pribadi milik pengguna berdasarkan nomor urut catatannya.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      note_number: {
+        type: 'NUMBER',
+        description: 'Nomor urut catatan yang ingin dihapus (misal 1, 2, 3).',
+      },
+    },
+    required: ['note_number'],
+  },
+};
+
+// --- Tool Media & File ---
 const CREATE_STICKER_DECLARATION = {
   name: 'create_sticker',
   description:
@@ -44,7 +126,7 @@ const CREATE_STICKER_DECLARATION = {
 const CONVERT_FILE_DECLARATION = {
   name: 'convert_file',
   description:
-    'Mengonversi file, dokumen, gambar, audio, video, arsip, spreadsheet, font, database, atau model 3D yang dilampirkan/di-reply pengguna ke format tujuan yang diminta sesuai kategori logisnya. Panggil fungsi ini HANYA jika pengguna meminta konversi format file (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx", "kompres ke zip").',
+    'Mengonversi file, dokumen, gambar, audio, video, arsip, spreadsheet, font, database, atau model 3D yang dilampirkan/di-reply pengguna ke format tujuan yang diminta sesuai kategori logisnya. Pertahankan nama file asli kecuali pengguna menyebut nama khusus.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -53,8 +135,65 @@ const CONVERT_FILE_DECLARATION = {
         description:
           'Ekstensi format tujuan tanpa titik awal (contoh: "pdf", "docx", "txt", "mp3", "wav", "mp4", "png", "jpg", "ico", "xlsx", "csv", "json", "yaml", "zip", "tar.gz", "woff2", "stl", "sql").',
       },
+      output_name: {
+        type: 'STRING',
+        description:
+          'Nama file hasil tanpa ekstensi, HANYA diisi jika pengguna secara eksplisit memberi nama file baru (misal "namakan fotogua"); kosongkan agar memakai nama asli file.',
+      },
     },
     required: ['target_format'],
+  },
+};
+
+const EXTRACT_ARCHIVE_DECLARATION = {
+  name: 'extract_archive',
+  description:
+    'Mengekstrak/membuka isi file arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) ke folder bernama sesuai nama file arsip aslinya lalu mengirimkan struktur folder beserta file di dalamnya.',
+};
+
+const COMPRESS_FILE_DECLARATION = {
+  name: 'compress_file',
+  description:
+    'Mengompres atau memperkecil ukuran file gambar, video, audio, GIF, PDF, Office (.docx/.xlsx/.pptx), atau file umum tanpa mengubah isi utama secara merusak.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      level: {
+        type: 'STRING',
+        description: 'Tingkat kompresi: "light" (ringan), "medium" (sedang/default), atau "strong" (ekstrem/maksimal).',
+      },
+      target_size_kb: {
+        type: 'NUMBER',
+        description: 'Target ukuran maksimal hasil kompresi dalam kilobyte (misal 200 untuk 200 KB atau 5120 untuk 5 MB); kosongkan jika tidak disebut.',
+      },
+      output_name: {
+        type: 'STRING',
+        description: 'Nama file output tanpa ekstensi jika pengguna meminta nama khusus (opsional).',
+      },
+    },
+  },
+};
+
+const UPSCALE_IMAGE_DECLARATION = {
+  name: 'upscale_image',
+  description:
+    'Meningkatkan resolusi (upscale 2x-4x) dan menjernihkan/enhance kualitas foto atau gambar agar lebih tajam dan HD.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      scale: {
+        type: 'NUMBER',
+        description: 'Faktor pembesaran resolusi: 2 (2x default), 3 (3x), atau 4 (4x).',
+      },
+      mode: {
+        type: 'STRING',
+        description: 'Mode peningkatan kualitas: "auto" (default), "photo" (foto/wajah), "anime" (ilustrasi/kartun), atau "sharp" (dokumen/teks/detail tajam).',
+      },
+      output_name: {
+        type: 'STRING',
+        description: 'Nama file output tanpa ekstensi jika pengguna meminta nama khusus (opsional).',
+      },
+    },
   },
 };
 
@@ -77,7 +216,8 @@ function formatMediaContextTag(mediaContext) {
     const extHint = mediaContext.ext ? ` (.${mediaContext.ext})` : '';
     mediaNoun = `dokumen/file${nameHint}${extHint}`;
   } else {
-    mediaNoun = 'gambar';
+    const nameHint = mediaContext.fileName ? ` "${mediaContext.fileName}"` : '';
+    mediaNoun = `gambar${nameHint}`;
   }
   const actionVerb = mediaContext.isQuoted ? 'me-reply' : 'melampirkan';
   return `[Pengguna ${actionVerb} ${mediaNoun}]`;
@@ -137,9 +277,134 @@ function buildGeminiContents(historyRows, latestSenderName, latestUserText, isGr
 }
 
 /**
+ * Mengubah hasil functionCall dari Gemini menjadi format objek tool internal yang seragam.
+ */
+function parseGeminiToolCall(functionCall, textContent) {
+  const toolName = functionCall?.name;
+  const rawArgs = functionCall?.args || {};
+
+  switch (toolName) {
+    case 'save_note':
+      return {
+        type: 'tool_call',
+        toolName: 'save_note',
+        args: {
+          title: String(rawArgs.title || '').trim(),
+          content: String(rawArgs.content || '').trim(),
+        },
+        text: textContent,
+      };
+    case 'list_notes':
+      return {
+        type: 'tool_call',
+        toolName: 'list_notes',
+        args: {
+          query: String(rawArgs.query || '').trim(),
+        },
+        text: textContent,
+      };
+    case 'update_note':
+      return {
+        type: 'tool_call',
+        toolName: 'update_note',
+        args: {
+          note_number: Number(rawArgs.note_number || 0),
+          title: rawArgs.title !== undefined ? String(rawArgs.title || '').trim() : undefined,
+          content: String(rawArgs.content || '').trim(),
+        },
+        text: textContent,
+      };
+    case 'delete_note':
+      return {
+        type: 'tool_call',
+        toolName: 'delete_note',
+        args: {
+          note_number: Number(rawArgs.note_number || 0),
+        },
+        text: textContent,
+      };
+    case 'create_sticker': {
+      const parsedStart = Number(rawArgs.start_seconds);
+      const parsedDuration = Number(rawArgs.duration_seconds);
+      return {
+        type: 'tool_call',
+        toolName: 'create_sticker',
+        args: {
+          with_sound: Boolean(rawArgs.with_sound),
+          start_seconds: Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0,
+          duration_seconds:
+            rawArgs.duration_seconds !== null &&
+            rawArgs.duration_seconds !== undefined &&
+            Number.isFinite(parsedDuration) &&
+            parsedDuration > 0
+              ? parsedDuration
+              : null,
+        },
+        text: textContent,
+      };
+    }
+    case 'convert_file':
+      return {
+        type: 'tool_call',
+        toolName: 'convert_file',
+        args: {
+          target_format: String(rawArgs.target_format || '')
+            .trim()
+            .toLowerCase()
+            .replace(/^\.+/, ''),
+          output_name: String(rawArgs.output_name || '').trim(),
+        },
+        text: textContent,
+      };
+    case 'extract_archive':
+      return {
+        type: 'tool_call',
+        toolName: 'extract_archive',
+        args: {},
+        text: textContent,
+      };
+    case 'compress_file': {
+      const parsedKb = Number(rawArgs.target_size_kb);
+      return {
+        type: 'tool_call',
+        toolName: 'compress_file',
+        args: {
+          level: String(rawArgs.level || 'medium').trim().toLowerCase(),
+          target_size_kb: Number.isFinite(parsedKb) && parsedKb > 0 ? parsedKb : null,
+          output_name: String(rawArgs.output_name || '').trim(),
+        },
+        text: textContent,
+      };
+    }
+    case 'upscale_image': {
+      const parsedScale = Number(rawArgs.scale);
+      return {
+        type: 'tool_call',
+        toolName: 'upscale_image',
+        args: {
+          scale: Number.isFinite(parsedScale) && parsedScale >= 2 ? parsedScale : 2,
+          mode: String(rawArgs.mode || 'auto').trim().toLowerCase(),
+          output_name: String(rawArgs.output_name || '').trim(),
+        },
+        text: textContent,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
  * Mengirim percakapan ke Gemini API dan mengembalikan teks jawaban atau instruksi pemanggilan tool.
  */
-async function askGemini({ historyRows, senderName, userMessage, isGroup, mediaContext = null }) {
+async function askGemini({
+  historyRows,
+  senderName,
+  userMessage,
+  isGroup,
+  mediaContext = null,
+  userNotes = null,
+}) {
   if (!GEMINI_API_KEY) {
     throw new Error('[GEMINI] GEMINI_API_KEY belum diatur di Environment Variables.');
   }
@@ -149,24 +414,40 @@ async function askGemini({ historyRows, senderName, userMessage, isGroup, mediaC
   )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
   const contents = buildGeminiContents(historyRows, senderName, userMessage, isGroup, mediaContext);
+  const systemText =
+    userNotes !== null ? `${SYSTEM_PROMPT}\n\n${formatNotesForPrompt(userNotes)}` : SYSTEM_PROMPT;
+
+  const declarations = [
+    SAVE_NOTE_DECLARATION,
+    LIST_NOTES_DECLARATION,
+    UPDATE_NOTE_DECLARATION,
+    DELETE_NOTE_DECLARATION,
+  ];
+
+  if (mediaContext) {
+    declarations.push(CONVERT_FILE_DECLARATION, COMPRESS_FILE_DECLARATION);
+    if (mediaContext.isArchive) {
+      declarations.push(EXTRACT_ARCHIVE_DECLARATION);
+    }
+    if (mediaContext.canUpscale) {
+      declarations.push(UPSCALE_IMAGE_DECLARATION);
+    }
+    if (mediaContext.canMakeSticker) {
+      declarations.push(CREATE_STICKER_DECLARATION);
+    }
+  }
 
   const payload = {
     system_instruction: {
-      parts: [{ text: SYSTEM_PROMPT }],
+      parts: [{ text: systemText }],
     },
     contents,
+    tools: [{ functionDeclarations: declarations }],
     generationConfig: {
       temperature: 0.7,
       maxOutputTokens: 1024,
     },
   };
-
-  if (mediaContext) {
-    const declarations = mediaContext.canMakeSticker
-      ? [CREATE_STICKER_DECLARATION, CONVERT_FILE_DECLARATION]
-      : [CONVERT_FILE_DECLARATION];
-    payload.tools = [{ functionDeclarations: declarations }];
-  }
 
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -194,42 +475,11 @@ async function askGemini({ historyRows, senderName, userMessage, isGroup, mediaC
     .trim();
 
   const fnPart = parts.find((part) => part.functionCall);
-  if (fnPart?.functionCall?.name === 'create_sticker') {
-    const rawArgs = fnPart.functionCall.args || {};
-    const parsedStart = Number(rawArgs.start_seconds);
-    const parsedDuration = Number(rawArgs.duration_seconds);
-
-    return {
-      type: 'tool_call',
-      toolName: 'create_sticker',
-      args: {
-        with_sound: Boolean(rawArgs.with_sound),
-        start_seconds: Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0,
-        duration_seconds:
-          rawArgs.duration_seconds !== null &&
-          rawArgs.duration_seconds !== undefined &&
-          Number.isFinite(parsedDuration) &&
-          parsedDuration > 0
-            ? parsedDuration
-            : null,
-      },
-      text: textContent,
-    };
-  }
-
-  if (fnPart?.functionCall?.name === 'convert_file') {
-    const rawTarget = String(fnPart.functionCall.args?.target_format || '')
-      .trim()
-      .toLowerCase()
-      .replace(/^\.+/, '');
-    return {
-      type: 'tool_call',
-      toolName: 'convert_file',
-      args: {
-        target_format: rawTarget,
-      },
-      text: textContent,
-    };
+  if (fnPart?.functionCall) {
+    const parsedCall = parseGeminiToolCall(fnPart.functionCall, textContent);
+    if (parsedCall) {
+      return parsedCall;
+    }
   }
 
   return {
