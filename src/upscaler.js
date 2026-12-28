@@ -81,9 +81,9 @@ async function enhanceAndUpscaleImage(
   const effectiveScale = Number((targetW / origW).toFixed(2));
   const hasAlpha = Boolean(meta.hasAlpha);
 
-  // Pra-denoise ringan untuk menekan blok JPEG/artifact sebelum pembesaran
+  // Pra-denoise ringan HANYA untuk ilustrasi/anime beresolusi kecil agar teks & detail UI tidak buram
   let workingBuffer = orientedBuffer;
-  if (resolvedMode === 'anime' || (resolvedMode === 'auto' && Math.max(origW, origH) < 720)) {
+  if (resolvedMode === 'anime' && Math.max(origW, origH) < 600) {
     workingBuffer = await sharp(workingBuffer).median(3).toBuffer();
   }
 
@@ -100,25 +100,22 @@ async function enhanceAndUpscaleImage(
 
   let pipeline = sharp(workingBuffer).resize(targetW, targetH, { kernel: 'lanczos3' });
 
-  // Peningkatan kontras lokal, kejernihan warna, dan penajaman tepi selektif sesuai mode
+  // Penajaman tepi selektif yang bersih & natural (m1=0 agar area rata bebas noise/halo, tanpa CLAHE 3x3 yang merusak warna)
   if (resolvedMode === 'photo') {
     pipeline = pipeline
-      .clahe({ width: 4, height: 4, maxSlope: 2 })
-      .modulate({ brightness: 1.03, saturation: 1.07 })
-      .sharpen({ sigma: 1.0, m1: 0.4, m2: 1.8 });
+      .modulate({ brightness: 1.01, saturation: 1.03 })
+      .sharpen({ sigma: 0.8, m1: 0, m2: 0.8 });
   } else if (resolvedMode === 'anime') {
     pipeline = pipeline
-      .modulate({ saturation: 1.12 })
-      .sharpen({ sigma: 0.9, m1: 0.3, m2: 2.8, x1: 3, y2: 12, y3: 24 });
+      .modulate({ saturation: 1.06 })
+      .sharpen({ sigma: 0.8, m1: 0, m2: 1.3 });
   } else if (resolvedMode === 'sharp') {
     pipeline = pipeline
-      .normalize()
-      .sharpen({ sigma: 1.3, m1: 0.6, m2: 3.0 });
+      .sharpen({ sigma: 1.0, m1: 0, m2: 1.5 });
   } else {
     pipeline = pipeline
-      .clahe({ width: 3, height: 3, maxSlope: 2 })
-      .modulate({ brightness: 1.02, saturation: 1.08 })
-      .sharpen({ sigma: 1.1, m1: 0.5, m2: 2.0, x1: 2, y2: 10, y3: 20 });
+      .modulate({ brightness: 1.01, saturation: 1.04 })
+      .sharpen({ sigma: 0.9, m1: 0, m2: 1.0 });
   }
 
   let outExt;
