@@ -29,10 +29,13 @@ function runFfmpeg(args) {
     execFile(
       ffmpegPath,
       args,
-      { timeout: 60000, maxBuffer: 10 * 1024 * 1024 },
+      { timeout: 120000, maxBuffer: 10 * 1024 * 1024 },
       (error, _stdout, stderr) => {
         if (error) {
-          return reject(new Error(`FFmpeg error: ${stderr || error.message}`));
+          const detail =
+            stderr?.trim() ||
+            `${error.message} (code=${error.code}, signal=${error.signal}, killed=${error.killed})`;
+          return reject(new Error(`FFmpeg error: ${detail}`));
         }
         resolve();
       }
@@ -211,8 +214,12 @@ async function createWhatsAppSticker(
 
     if (isAnimated) {
       let finalDurationSec = requestedDurationSec;
+      const isLongClip = finalDurationSec > 6;
+      const fps = isLongClip ? 8 : 10;
+      const size = isLongClip ? 320 : 384;
+      const quality = isLongClip ? 35 : 45;
 
-      // Konversi GIF/MP4 -> stiker animasi WebP 512x512 (default 6 detik, 12 fps, 1 thread agar tidak macet)
+      // Konversi GIF/MP4 -> stiker animasi WebP adaptif (hemat CPU & RAM untuk container kecil)
       await runFfmpeg([
         '-nostdin',
         '-y',
@@ -221,20 +228,21 @@ async function createWhatsAppSticker(
         ...seekArgs,
         '-i', inputPath,
         '-t', String(finalDurationSec),
+        '-sws_flags', 'fast_bilinear',
         '-vcodec', 'libwebp',
-        '-vf', 'fps=12,scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000',
+        '-vf', `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,format=rgba,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
         '-loop', '0',
         '-preset', 'default',
-        '-compression_level', '2',
+        '-compression_level', '0',
         '-an',
         '-fps_mode', 'vfr',
-        '-q:v', '50',
+        '-q:v', String(quality),
         outputPath,
       ]);
 
       let webpBuffer = await fs.readFile(outputPath);
 
-      // Jika ukuran stiker animasi melebihi 500 KB, kompres otomatis agar pasti diterima WhatsApp
+      // Jika ukuran stiker animasi melebihi 500 KB, kompres ulang ke preset ultra-ringan agar pasti diterima WhatsApp
       if (webpBuffer.length > MAX_ANIMATED_WEBP_BYTES) {
         finalDurationSec = Math.min(finalDurationSec, 5);
         await runFfmpeg([
@@ -245,14 +253,15 @@ async function createWhatsAppSticker(
           ...seekArgs,
           '-i', inputPath,
           '-t', String(finalDurationSec),
+          '-sws_flags', 'fast_bilinear',
           '-vcodec', 'libwebp',
-          '-vf', 'fps=10,scale=320:320:force_original_aspect_ratio=decrease,format=rgba,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#00000000',
+          '-vf', 'fps=8,scale=256:256:force_original_aspect_ratio=decrease:flags=fast_bilinear,format=rgba,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=#00000000',
           '-loop', '0',
           '-preset', 'default',
-          '-compression_level', '2',
+          '-compression_level', '0',
           '-an',
           '-fps_mode', 'vfr',
-          '-q:v', '35',
+          '-q:v', '25',
           outputPath,
         ]);
         webpBuffer = await fs.readFile(outputPath);
