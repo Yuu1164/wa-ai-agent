@@ -47,8 +47,24 @@ const botStatus = {
   lastConnectedAt: null,
 };
 
-let isRequestingPairing = false;
+let reconnectTimer = null;
 const botStartTimestampSec = Math.floor(Date.now() / 1000);
+
+/**
+ * Menjadwalkan koneksi ulang Baileys secara tunggal agar timer tidak bertumpuk.
+ */
+function scheduleReconnect(delayMs = 5000) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsAppBot().catch((err) => {
+      console.error('[WA] Gagal menyambungkan ulang:', err);
+      scheduleReconnect(5000);
+    });
+  }, delayMs);
+}
 
 /**
  * 1. Menjalankan Server HTTP Mini (untuk Health-Check & UptimeRobot)
@@ -576,7 +592,20 @@ function parseGroupTrigger(rawText, contextInfo, sock) {
 async function startWhatsAppBot() {
   botStatus.whatsapp = 'connecting';
 
-  const { state, saveCreds, clearSession } = await useTiDBAuthState(SESSION_ID);
+  let { state, saveCreds, clearSession } = await useTiDBAuthState(SESSION_ID);
+
+  // Bersihkan sisa sesi pairing yang belum tuntas di TiDB agar Baileys tidak terjebak loop 408
+  if (
+    !state.creds.account &&
+    (state.creds.me || state.creds.pairingCode || state.creds.registered)
+  ) {
+    console.log(
+      '[PAIRING] Menemukan sesi belum selesai/kedaluwarsa di TiDB. Membersihkan sesi untuk pairing baru...'
+    );
+    await clearSession();
+    ({ state, saveCreds, clearSession } = await useTiDBAuthState(SESSION_ID));
+  }
+
   const { version } = await fetchLatestBaileysVersion();
   console.log(`[WA] Menggunakan protokol Baileys WA Web versi: ${version.join('.')}`);
 
@@ -593,17 +622,26 @@ async function startWhatsAppBot() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  // Jika sesi belum terdaftar di TiDB, minta Pairing Code 8 digit
-  if (!state.creds.registered && !isRequestingPairing) {
-    if (!BOT_PHONE_NUMBER) {
-      console.error(
-        '[PAIRING] ERROR: BOT_PHONE_NUMBER belum diisi di Environment Variables! Contoh: 6281234567890'
-      );
-    } else {
-      isRequestingPairing = true;
-      console.log(`[PAIRING] Menyiapkan Pairing Code 8 digit untuk nomor ${BOT_PHONE_NUMBER}...`);
+  let pairingCodeRequested = false;
+  let hasOpened = false;
 
-      setTimeout(async () => {
+  // Pantau status koneksi WhatsApp dan tangani permintaan Pairing Code saat event qr siap
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect, qr, isNewLogin } = update;
+
+    if (isNewLogin) {
+      console.log('[PAIRING] Perangkat berhasil ditautkan! Menyambungkan ulang sesi...');
+    }
+
+    if (qr && !pairingCodeRequested && !state.creds.account) {
+      pairingCodeRequested = true;
+
+      if (!BOT_PHONE_NUMBER) {
+        console.error(
+          '[PAIRING] ERROR: BOT_PHONE_NUMBER belum diisi di Environment Variables! Contoh: 6281234567890'
+        );
+      } else {
+        console.log(`[PAIRING] Menyiapkan Pairing Code 8 digit untuk nomor ${BOT_PHONE_NUMBER}...`);
         try {
           const code = await sock.requestPairingCode(BOT_PHONE_NUMBER);
           const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
@@ -612,22 +650,21 @@ async function startWhatsAppBot() {
           console.log('  KODE PAIRING WHATSAPP (8 DIGIT):', formattedCode);
           console.log('  Buka WhatsApp di HP Tumbal -> Perangkat Tertaut');
           console.log('  -> Tautkan Perangkat -> Tautkan dengan nomor telepon');
+          console.log('  Segera masukkan kode ini dalam ±2 menit sebelum kedaluwarsa.');
           console.log('======================================================\n');
           botStatus.whatsapp = 'awaiting_pairing';
         } catch (err) {
-          console.error('[PAIRING] Gagal meminta Pairing Code:', err.message);
-        } finally {
-          isRequestingPairing = false;
+          const errStatus = err?.output?.statusCode;
+          console.error(
+            `[PAIRING] Gagal meminta Pairing Code${errStatus ? ` (status ${errStatus})` : ''}:`,
+            err?.message || err
+          );
         }
-      }, 3000);
+      }
     }
-  }
-
-  // Pantau status koneksi WhatsApp
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect } = update;
 
     if (connection === 'open') {
+      hasOpened = true;
       botStatus.whatsapp = 'connected';
       botStatus.lastConnectedAt = new Date().toISOString();
       console.log(
@@ -637,18 +674,31 @@ async function startWhatsAppBot() {
 
     if (connection === 'close') {
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+      const reasonMsg = lastDisconnect?.error?.message || '-';
+      const isLoggedOut =
+        statusCode === DisconnectReason.loggedOut ||
+        statusCode === DisconnectReason.badSession;
+      const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+      const isUnpairedFailure = !hasOpened && !state.creds.account && !isRestartRequired;
 
-      botStatus.whatsapp = isLoggedOut ? 'logged_out' : 'disconnected';
-      console.warn(`[WA] Koneksi terputus (kode: ${statusCode}). LoggedOut: ${isLoggedOut}`);
+      console.warn(
+        `[WA] Koneksi terputus (kode: ${statusCode}, alasan: ${reasonMsg}). LoggedOut: ${isLoggedOut}`
+      );
 
-      if (isLoggedOut) {
-        console.log('[WA] Sesi dicabut oleh WhatsApp. Membersihkan sesi di TiDB untuk pairing baru...');
+      if (isLoggedOut || isUnpairedFailure) {
+        botStatus.whatsapp = isLoggedOut ? 'logged_out' : 'disconnected';
+        console.log(
+          isLoggedOut
+            ? '[WA] Sesi dicabut oleh WhatsApp. Membersihkan sesi di TiDB untuk pairing baru...'
+            : '[PAIRING] Pairing belum selesai atau kedaluwarsa. Membersihkan sesi di TiDB agar kode baru dibuat...'
+        );
         await clearSession();
-        setTimeout(() => startWhatsAppBot(), 5000);
+        scheduleReconnect(5000);
       } else {
-        console.log('[WA] Mencoba menyambungkan ulang dalam 5 detik...');
-        setTimeout(() => startWhatsAppBot(), 5000);
+        botStatus.whatsapp = 'disconnected';
+        const delayMs = isRestartRequired ? 2000 : 5000;
+        console.log(`[WA] Mencoba menyambungkan ulang dalam ${delayMs / 1000} detik...`);
+        scheduleReconnect(delayMs);
       }
     }
   });
