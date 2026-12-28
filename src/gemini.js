@@ -1,4 +1,5 @@
 import { formatNotesForPrompt } from './notes.js';
+import { formatReplyChainForPrompt } from './replyChain.js';
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 // Default menggunakan gemini-3.5-flash-lite; bisa diganti ke gemini-3.8-flash lewat Secrets
@@ -12,6 +13,7 @@ const SYSTEM_PROMPT = [
   'Jika berada di dalam grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang berbicara.',
   'Hindari format tabel Markdown yang lebar karena sulit dibaca di WhatsApp; gunakan poin singkat jika perlu.',
   'Kamu selalu mengingat catatan pribadi milik pengguna aktif yang dilampirkan pada bagian bawah instruksi sistem. Jangan pernah mengakses, menebak, atau membagikan catatan milik pengguna lain.',
+  'Jika pengguna me-reply pesan atau rangkaian pesan ([Pesan yang Di-reply pengguna] atau [Konteks Rantai Reply]), baca seluruh isi rantai reply secara kronologis dari pesan paling awal (#1) hingga terbaru agar konteks percakapan tetap nyambung, baik untuk menjawab, melanjutkan diskusi, merangkum, menerjemahkan, maupun menyimpannya ke catatan via save_note.',
   'Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna hanya bilang "mau buat catatan" tanpa isi, tanyakan dulu isi catatan yang ingin dicatat.',
   'Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil tool list_notes (atau langsung jawab dari daftar catatannya jika bertanya tentang isi tertentu, misal "besok jadwal saya apa sesuai catatan"). Jika pengguna meminta mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
   'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15", "detik 0-30", "maksimal", atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
@@ -227,7 +229,14 @@ function formatMediaContextTag(mediaContext) {
  * Menyusun riwayat pesan dari TiDB + pesan terbaru menjadi format `contents` yang valid bagi Gemini API.
  * Gemini mewajibkan percakapan diawali role 'user' dan bergantian antara 'user' dan 'model'.
  */
-function buildGeminiContents(historyRows, latestSenderName, latestUserText, isGroup, mediaContext = null) {
+function buildGeminiContents(
+  historyRows,
+  latestSenderName,
+  latestUserText,
+  isGroup,
+  mediaContext = null,
+  replyChain = []
+) {
   const rawTurns = [];
 
   for (const row of historyRows) {
@@ -242,12 +251,13 @@ function buildGeminiContents(historyRows, latestSenderName, latestUserText, isGr
     });
   }
 
-  // Tambahkan pesan terbaru yang barusan dikirim pengguna (+ konteks media jika ada)
+  // Tambahkan konteks rantai reply (jika ada), konteks media (jika ada), dan pesan terbaru pengguna
+  const replyTag = formatReplyChainForPrompt(replyChain);
   const mediaTag = formatMediaContextTag(mediaContext);
   const labeledUserText = isGroup
     ? `[${latestSenderName}]: ${latestUserText}`
     : latestUserText;
-  const currentText = mediaTag ? `${mediaTag}\n${labeledUserText}` : labeledUserText;
+  const currentText = [replyTag, mediaTag, labeledUserText].filter(Boolean).join('\n');
 
   rawTurns.push({
     role: 'user',
@@ -404,6 +414,7 @@ async function askGemini({
   isGroup,
   mediaContext = null,
   userNotes = null,
+  replyChain = [],
 }) {
   if (!GEMINI_API_KEY) {
     throw new Error('[GEMINI] GEMINI_API_KEY belum diatur di Environment Variables.');
@@ -413,7 +424,14 @@ async function askGemini({
     GEMINI_MODEL
   )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
-  const contents = buildGeminiContents(historyRows, senderName, userMessage, isGroup, mediaContext);
+  const contents = buildGeminiContents(
+    historyRows,
+    senderName,
+    userMessage,
+    isGroup,
+    mediaContext,
+    replyChain
+  );
   const systemText =
     userNotes !== null ? `${SYSTEM_PROMPT}\n\n${formatNotesForPrompt(userNotes)}` : SYSTEM_PROMPT;
 

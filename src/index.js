@@ -14,7 +14,7 @@ import makeWASocket, {
   downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 
-import { testDbConnection } from './db.js';
+import { pool, testDbConnection } from './db.js';
 import { useTiDBAuthState } from './tidbAuthState.js';
 import { getRecentMessages, saveMessage, clearChatMemory } from './memory.js';
 import {
@@ -26,18 +26,30 @@ import {
   clearUserNotes,
   formatNotesList,
 } from './notes.js';
+import {
+  ensureReplyIndexTable,
+  recordMessage,
+  getMessage,
+  resolveReplyChain,
+} from './replyChain.js';
 import { askGemini } from './gemini.js';
-import { createWhatsAppSticker } from './sticker.js';
 import {
   ConversionError,
   extractExtFromFileName,
   stripSingleExtension,
-  convertFileBuffer,
-  extractArchiveBuffer,
   getSupportedFormatsSummary,
-} from './converter.js';
-import { compressFileBuffer } from './compressor.js';
-import { enhanceAndUpscaleImage } from './upscaler.js';
+} from './fileUtils.js';
+
+// Lazy-loader modul berat (sharp, pdf-lib, ffmpeg, unpdf, xlsx, sql.js) agar startup RAM container tetap rendah
+let stickerModPromise = null;
+let converterModPromise = null;
+let compressorModPromise = null;
+let upscalerModPromise = null;
+
+const loadStickerModule = () => (stickerModPromise ??= import('./sticker.js'));
+const loadConverterModule = () => (converterModPromise ??= import('./converter.js'));
+const loadCompressorModule = () => (compressorModPromise ??= import('./compressor.js'));
+const loadUpscalerModule = () => (upscalerModPromise ??= import('./upscaler.js'));
 
 // --- Fix Jaringan Node.js 22 di Container Cloud (Paksa IPv4) ---
 // Mencegah error ENETUNREACH IPv6 & ETIMEDOUT saat mengunduh gambar/GIF dari mmg.whatsapp.net
@@ -85,6 +97,9 @@ const botStatus = {
   lastConnectedAt: null,
 };
 
+let healthServer = null;
+let activeSock = null;
+let isShuttingDown = false;
 let reconnectTimer = null;
 const botStartTimestampSec = Math.floor(Date.now() / 1000);
 
@@ -92,11 +107,13 @@ const botStartTimestampSec = Math.floor(Date.now() / 1000);
  * Menjadwalkan koneksi ulang Baileys secara tunggal agar timer tidak bertumpuk.
  */
 function scheduleReconnect(delayMs = 5000) {
+  if (isShuttingDown) return;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
   }
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    if (isShuttingDown) return;
     startWhatsAppBot().catch((err) => {
       console.error('[WA] Gagal menyambungkan ulang:', err);
       scheduleReconnect(5000);
@@ -119,6 +136,7 @@ function startHealthServer() {
           startedAt: botStatus.startedAt,
           lastConnectedAt: botStatus.lastConnectedAt,
           uptimeSeconds: Math.floor(process.uptime()),
+          memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
         })
       );
       return;
@@ -128,6 +146,7 @@ function startHealthServer() {
     res.end('Not Found');
   });
 
+  healthServer = server;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[HTTP] Server health-check aktif di http://0.0.0.0:${PORT}`);
   });
@@ -189,11 +208,49 @@ function extractContextInfo(unwrapped) {
 }
 
 /**
+ * 4b. Merangkum pesan (teks atau media) untuk disimpan di indeks rantai reply.
+ */
+function summarizeMessageForReplyIndex(unwrapped) {
+  if (!unwrapped || typeof unwrapped !== 'object') return '';
+  const text = extractMessageText(unwrapped);
+
+  if (unwrapped.imageMessage) {
+    return text ? `[Gambar] ${text}` : '[Gambar]';
+  }
+  if (unwrapped.videoMessage) {
+    const isGif = Boolean(unwrapped.videoMessage.gifPlayback);
+    const sec = Number(unwrapped.videoMessage.seconds || 0);
+    const tag = isGif ? '[GIF]' : sec > 0 ? `[Video ${sec}s]` : '[Video]';
+    return text ? `${tag} ${text}` : tag;
+  }
+  if (unwrapped.documentMessage) {
+    const name = unwrapped.documentMessage.fileName || 'file';
+    return text ? `[Dokumen: ${name}] ${text}` : `[Dokumen: ${name}]`;
+  }
+  if (unwrapped.audioMessage) {
+    return unwrapped.audioMessage.ptt ? '[Voice Note]' : '[Audio]';
+  }
+  if (unwrapped.stickerMessage) {
+    return '[Stiker]';
+  }
+  return text;
+}
+
+/**
  * 5. Mengambil angka ID bersih dari JID WhatsApp (format 628xxx:12@s.whatsapp.net maupun 12345:12@lid)
  */
 function normalizeJidUser(jid) {
   if (!jid || typeof jid !== 'string') return '';
   return jid.split('@')[0].split(':')[0].trim();
+}
+
+/**
+ * Menentukan nama pengirim fallback ('AI Bot' atau 'Pengguna') untuk pesan lama yang belum terindeks.
+ */
+function formatSenderFallbackName(jid, sock) {
+  const user = normalizeJidUser(jid);
+  if (!user) return 'Pengguna';
+  return getBotIdentifiers(sock).includes(user) ? 'AI Bot' : 'Pengguna';
 }
 
 /**
@@ -579,7 +636,7 @@ function parseNoteCommand(text, { allowPlainKeywords = false } = {}) {
   if (quickAdd) {
     const rawBody = (quickAdd[1] || '').trim();
     if (!rawBody) {
-      return { isCommand: true, action: 'list', query: '' };
+      return { isCommand: true, action: 'add_or_list', query: '' };
     }
     return { isCommand: true, action: 'add', title: '', content: rawBody };
   }
@@ -873,6 +930,7 @@ async function handleStickerCommand(
     }
 
     // Konversi menjadi stiker WebP (+ audio Ogg Opus hingga 30 detik jika stiker bersuara)
+    const { createWhatsAppSticker } = await loadStickerModule();
     const {
       stickerBuffer,
       soundBuffer,
@@ -975,6 +1033,7 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
     }
 
     const baseName = stripSingleExtension(outputName || mediaInfo.fileName || 'file');
+    const { convertFileBuffer } = await loadConverterModule();
 
     const result = await convertFileBuffer(mediaBuffer, {
       sourceExt: mediaInfo.ext,
@@ -1056,6 +1115,7 @@ async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
       return { sent: false };
     }
 
+    const { extractArchiveBuffer } = await loadConverterModule();
     const extracted = await extractArchiveBuffer(mediaBuffer, {
       sourceExt: mediaInfo.ext,
       archiveName: mediaInfo.fileName,
@@ -1159,6 +1219,7 @@ async function handleCompressCommand(
     }
 
     const baseName = stripSingleExtension(outputName || mediaInfo.fileName || 'file');
+    const { compressFileBuffer } = await loadCompressorModule();
     const result = await compressFileBuffer(mediaBuffer, {
       sourceExt: mediaInfo.ext || mediaInfo.inputExt,
       baseName,
@@ -1250,6 +1311,7 @@ async function handleUpscaleCommand(
     }
 
     const baseName = stripSingleExtension(outputName || mediaInfo.fileName || 'image');
+    const { enhanceAndUpscaleImage } = await loadUpscalerModule();
     const result = await enhanceAndUpscaleImage(mediaBuffer, {
       sourceExt: mediaInfo.ext || mediaInfo.inputExt,
       baseName,
@@ -1289,18 +1351,26 @@ async function handleUpscaleCommand(
 async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, noteCmd) {
   await sock.sendPresenceUpdate('composing', chatJid);
   try {
-    if (noteCmd.action === 'list') {
-      const notes = await listUserNotes(senderUserId, { query: noteCmd.query || '' });
-      const reply = formatNotesList(notes, senderName, noteCmd.query || '');
+    let activeCmd = noteCmd;
+    if (activeCmd.action === 'add_or_list') {
+      const replyText = String(activeCmd.quotedText || '').trim();
+      activeCmd = replyText
+        ? { ...activeCmd, action: 'add', title: '', content: replyText }
+        : { ...activeCmd, action: 'list', query: '' };
+    }
+
+    if (activeCmd.action === 'list') {
+      const notes = await listUserNotes(senderUserId, { query: activeCmd.query || '' });
+      const reply = formatNotesList(notes, senderName, activeCmd.query || '');
       await sock.sendMessage(chatJid, { text: reply }, { quoted: msg });
       return;
     }
 
-    if (noteCmd.action === 'add') {
+    if (activeCmd.action === 'add') {
       const saved = await createUserNote(senderUserId, {
         userName: senderName,
-        title: noteCmd.title || '',
-        content: noteCmd.content,
+        title: activeCmd.title || '',
+        content: activeCmd.content,
       });
       const titleTag = saved.title ? ` *${saved.title}* —` : '';
       await sock.sendMessage(
@@ -1315,15 +1385,15 @@ async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, n
       return;
     }
 
-    if (noteCmd.action === 'update') {
-      const updated = await updateUserNote(senderUserId, noteCmd.noteNumber, {
-        title: noteCmd.title,
-        content: noteCmd.content,
+    if (activeCmd.action === 'update') {
+      const updated = await updateUserNote(senderUserId, activeCmd.noteNumber, {
+        title: activeCmd.title,
+        content: activeCmd.content,
       });
       if (!updated) {
         await sock.sendMessage(
           chatJid,
-          { text: `Catatan *#${noteCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
+          { text: `Catatan *#${activeCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
           { quoted: msg }
         );
         return;
@@ -1336,12 +1406,12 @@ async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, n
       return;
     }
 
-    if (noteCmd.action === 'delete') {
-      const deleted = await deleteUserNote(senderUserId, noteCmd.noteNumber);
+    if (activeCmd.action === 'delete') {
+      const deleted = await deleteUserNote(senderUserId, activeCmd.noteNumber);
       if (!deleted) {
         await sock.sendMessage(
           chatJid,
-          { text: `Catatan *#${noteCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
+          { text: `Catatan *#${activeCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
           { quoted: msg }
         );
         return;
@@ -1354,7 +1424,7 @@ async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, n
       return;
     }
 
-    if (noteCmd.action === 'clear') {
+    if (activeCmd.action === 'clear') {
       const count = await clearUserNotes(senderUserId);
       await sock.sendMessage(
         chatJid,
@@ -1376,12 +1446,15 @@ async function tryHandleUtilityCommand(
   mediaTarget,
   chatJid,
   text,
-  { isGroup, senderName, senderUserId, allowPlainNoteKeywords = false }
+  { isGroup, senderName, senderUserId, allowPlainNoteKeywords = false, quotedSummary = '' }
 ) {
   const noteCmd = parseNoteCommand(text, { allowPlainKeywords: allowPlainNoteKeywords });
   if (noteCmd.isCommand) {
     console.log(`[NOTES] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} (${senderUserId}) | action=${noteCmd.action}`);
-    await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, noteCmd);
+    await handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, {
+      ...noteCmd,
+      quotedText: quotedSummary,
+    });
     return true;
   }
 
@@ -1505,6 +1578,12 @@ async function startWhatsAppBot() {
   const { version } = await fetchLatestBaileysVersion();
   console.log(`[WA] Menggunakan protokol Baileys WA Web versi: ${version.join('.')}`);
 
+  if (activeSock) {
+    try {
+      activeSock.end(undefined);
+    } catch {}
+  }
+
   const sock = makeWASocket({
     version,
     auth: state,
@@ -1515,6 +1594,7 @@ async function startWhatsAppBot() {
     syncFullHistory: false,
     fetchAgent: ipv4HttpsAgent,
   });
+  activeSock = sock;
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -1573,6 +1653,8 @@ async function startWhatsAppBot() {
     }
 
     if (connection === 'close') {
+      if (isShuttingDown) return;
+
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
       const reasonMsg = lastDisconnect?.error?.message || '-';
       const isLoggedOut =
@@ -1621,15 +1703,10 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        const unwrapped = unwrapMessage(msg.message);
-        const rawText = extractMessageText(unwrapped);
-        if (!rawText) continue;
-
-        const contextInfo = extractContextInfo(unwrapped);
         const isGroup = chatJid.endsWith('@g.us');
         const senderName = msg.pushName || 'Pengguna';
 
-        // Batasi seluruh fitur DM pribadi hanya untuk Owner
+        // Batasi seluruh fitur DM pribadi hanya untuk Owner (sebelum mengindeks pesan apa pun)
         if (!isGroup) {
           const allowed = await isOwnerDm(sock, msg, chatJid);
           if (!allowed) {
@@ -1639,6 +1716,51 @@ async function startWhatsAppBot() {
             continue;
           }
         }
+
+        const unwrapped = unwrapMessage(msg.message);
+        const rawText = extractMessageText(unwrapped);
+        const contextInfo = extractContextInfo(unwrapped);
+
+        // Indeks setiap pesan (termasuk pesan grup tanpa trigger) untuk menyambungkan rantai reply multi-level
+        const indexText = summarizeMessageForReplyIndex(unwrapped);
+        const quotedMsgId = contextInfo.stanzaId ? String(contextInfo.stanzaId) : null;
+        const senderJid = isGroup ? (msg.key.participant || '') : chatJid;
+        const quotedSummary = contextInfo.quotedMessage
+          ? summarizeMessageForReplyIndex(unwrapMessage(contextInfo.quotedMessage))
+          : '';
+        const quotedSenderFallback = formatSenderFallbackName(contextInfo.participant, sock);
+
+        const isPrivateNoteText =
+          /(?:^|\s)\/(?:catatan|catat|note|hapuscatatan)(\s|$)/i.test(rawText) ||
+          /^(?:catatan|lihat\s+catatan|catatan\s+saya)$/i.test(rawText) ||
+          /^mau\s+(?:buat|bikin|tulis)\s+catatan\b/i.test(rawText);
+
+        if (indexText && msg.key.id && !isPrivateNoteText) {
+          await recordMessage({
+            chatJid,
+            msgId: msg.key.id,
+            senderName,
+            senderJid,
+            text: indexText,
+            quotedMsgId,
+          }).catch(() => {});
+        }
+
+        if (quotedMsgId && quotedSummary && contextInfo.quotedMessage) {
+          const existingParent = await getMessage(chatJid, quotedMsgId).catch(() => null);
+          if (!existingParent) {
+            await recordMessage({
+              chatJid,
+              msgId: quotedMsgId,
+              senderName: quotedSenderFallback,
+              senderJid: contextInfo.participant || '',
+              text: quotedSummary,
+              quotedMsgId: null,
+            }).catch(() => {});
+          }
+        }
+
+        if (!rawText) continue;
 
         const mediaTarget = resolveMediaTarget(msg, unwrapped, contextInfo, chatJid);
         const senderUserId = await resolveSenderUserId(sock, msg, chatJid, isGroup);
@@ -1650,6 +1772,7 @@ async function startWhatsAppBot() {
             senderName,
             senderUserId,
             allowPlainNoteKeywords: !isGroup,
+            quotedSummary,
           })
         ) {
           continue;
@@ -1664,6 +1787,7 @@ async function startWhatsAppBot() {
                 '*Menu BotPromeks AI*\n\n' +
                 '• *Chat AI (DM):* Langsung kirim pesan (khusus Owner)\n' +
                 '• *Chat AI (Grup):* Pakai `/ai <pertanyaan>`, tag `@BotPromeks`, ketik `@bot`, atau *reply* pesan bot\n' +
+                '• *Baca Rantai Reply:* *Reply* pesan apa saja (termasuk reply berantai berlapis) agar AI selalu menyambung konteks\n' +
                 '• *Catatan Pribadi:* Ketik `catatan`, `/catatan`, `/catat <isi>`, `/catatan edit <no> <isi>`, `/catatan hapus <no>`, atau chat biasa _"mau buat catatan: ..."_\n' +
                 '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 0-30`, atau chat biasa ke AI (sinkron hingga 30 detik)\n' +
                 '• *File Converter:* Kirim/reply file lalu ketik `/convert <format>` (nama file asli dipertahankan) atau chat biasa ke AI (`/formats` untuk daftar lengkap)\n' +
@@ -1700,6 +1824,7 @@ async function startWhatsAppBot() {
               senderName,
               senderUserId,
               allowPlainNoteKeywords: true,
+              quotedSummary,
             })
           ) {
             continue;
@@ -1723,6 +1848,7 @@ async function startWhatsAppBot() {
               senderName,
               senderUserId,
               allowPlainNoteKeywords: true,
+              quotedSummary,
             })
           ) {
             continue;
@@ -1744,12 +1870,23 @@ async function startWhatsAppBot() {
 
         await sock.sendPresenceUpdate('composing', chatJid);
 
-        const [historyRows, userNotes] = await Promise.all([
+        const [historyRows, userNotes, replyChain] = await Promise.all([
           getRecentMessages(chatJid),
           listUserNotes(senderUserId).catch((err) => {
             console.warn('[NOTES] Gagal memuat catatan user:', err.message);
             return [];
           }),
+          quotedMsgId || contextInfo.quotedMessage
+            ? resolveReplyChain(chatJid, {
+                directQuotedMsgId: quotedMsgId || `inline:${msg.key.id}`,
+                directQuotedSenderName: quotedSenderFallback,
+                directQuotedSenderJid: contextInfo.participant || '',
+                directQuotedText: quotedSummary,
+              }).catch((err) => {
+                console.warn('[REPLY-CHAIN] Gagal menelusuri rantai reply:', err.message);
+                return [];
+              })
+            : Promise.resolve([]),
         ]);
         const mediaContext = mediaTarget
           ? {
@@ -1771,7 +1908,15 @@ async function startWhatsAppBot() {
           isGroup,
           mediaContext,
           userNotes,
+          replyChain,
         });
+
+        let userTurnForMemory = promptText;
+        if (replyChain.length > 0) {
+          const direct = replyChain[replyChain.length - 1];
+          const snippet = direct.text.length > 140 ? `${direct.text.slice(0, 140)}...` : direct.text;
+          userTurnForMemory = `(membalas [${direct.senderName}]: "${snippet}") ${promptText}`;
+        }
 
         if (aiResult.type === 'tool_call' && aiResult.toolName === 'save_note') {
           const content = String(aiResult.args?.content || '').trim();
@@ -1829,7 +1974,7 @@ async function startWhatsAppBot() {
           });
 
           if (result.sent) {
-            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(
               chatJid,
               'AI Bot',
@@ -1846,7 +1991,7 @@ async function startWhatsAppBot() {
 
           const result = await handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFmt, outputName);
           if (result.sent) {
-            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
           }
         } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'extract_archive' && mediaTarget) {
@@ -1855,7 +2000,7 @@ async function startWhatsAppBot() {
           );
           const result = await handleExtractCommand(sock, msg, mediaTarget, chatJid);
           if (result.sent) {
-            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
           }
         } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'compress_file' && mediaTarget) {
@@ -1868,7 +2013,7 @@ async function startWhatsAppBot() {
             outputName: aiResult.args?.output_name || '',
           });
           if (result.sent) {
-            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
           }
         } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'upscale_image' && mediaTarget) {
@@ -1881,21 +2026,31 @@ async function startWhatsAppBot() {
             outputName: aiResult.args?.output_name || '',
           });
           if (result.sent) {
-            await saveMessage(chatJid, senderName, 'user', promptText);
+            await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
           }
         } else {
           const replyText =
             aiResult.text || 'Maaf, saya tidak bisa menghasilkan jawaban untuk pesan tersebut.';
 
-          await saveMessage(chatJid, senderName, 'user', promptText);
+          await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
           await saveMessage(chatJid, 'AI Bot', 'model', replyText);
 
-          await sock.sendMessage(
+          const sentMsg = await sock.sendMessage(
             chatJid,
             { text: replyText },
             isGroup ? { quoted: msg } : undefined
           );
+          if (sentMsg?.key?.id) {
+            await recordMessage({
+              chatJid,
+              msgId: sentMsg.key.id,
+              senderName: 'AI Bot',
+              senderJid: sock.user?.id || '',
+              text: replyText,
+              quotedMsgId: msg.key.id || null,
+            }).catch(() => {});
+          }
         }
 
         await sock.sendPresenceUpdate('paused', chatJid);
@@ -1917,14 +2072,53 @@ async function startWhatsAppBot() {
 }
 
 /**
- * 12. Titik Masuk Utama Aplikasi
+ * 12. Penutupan Aplikasi Secara Halus (Graceful Shutdown untuk SIGTERM / SIGINT)
+ */
+async function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[SYSTEM] Menerima sinyal ${signal}. Menutup koneksi dengan aman...`);
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  const forceTimer = setTimeout(() => process.exit(0), 5000);
+  forceTimer.unref();
+
+  try {
+    await new Promise((resolve) => {
+      if (!healthServer) return resolve();
+      healthServer.close(() => resolve());
+    });
+  } catch {}
+
+  try {
+    activeSock?.end?.(undefined);
+  } catch {}
+
+  try {
+    await pool.end();
+  } catch {}
+
+  process.exit(0);
+}
+
+/**
+ * 13. Titik Masuk Utama Aplikasi
  */
 async function main() {
+  const startRssMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+  console.log(`[SYSTEM] Startup RSS RAM: ${startRssMb} MB`);
   startHealthServer();
   await testDbConnection();
-  await ensureNotesTable();
+  await Promise.all([ensureNotesTable(), ensureReplyIndexTable()]);
   await startWhatsAppBot();
 }
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 process.on('unhandledRejection', (reason) => {
   console.error('[PROCESS] Unhandled Rejection:', reason);

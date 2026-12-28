@@ -9,7 +9,10 @@ import sharp from 'sharp';
 import { PDFArray, PDFDocument, PDFName, PDFNumber, PDFRawStream } from 'pdf-lib';
 import AdmZip from 'adm-zip';
 
-import { ConversionError, MIME_MAP, normalizeExt, stripSingleExtension } from './converter.js';
+import { ConversionError, MIME_MAP, normalizeExt, stripSingleExtension } from './fileUtils.js';
+
+sharp.cache(false);
+sharp.concurrency(1);
 
 const RASTER_COMPRESS_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'tiff', 'tif', 'bmp']);
 const VIDEO_COMPRESS_EXTS = new Set(['mp4', 'mkv', 'mov', 'avi', 'wmv', 'webm', 'flv', '3gp', 'mpeg', 'mpg']);

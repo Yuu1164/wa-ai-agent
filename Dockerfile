@@ -24,5 +24,5 @@ USER node
 # Expose port 7860 untuk endpoint HTTP health-check
 EXPOSE 7860
 
-# Jalankan aplikasi bot
-CMD ["npm", "start"]
+# Jalankan aplikasi bot secara langsung (tanpa wrapper npm agar menerima SIGTERM langsung)
+CMD ["node", "src/index.js"]

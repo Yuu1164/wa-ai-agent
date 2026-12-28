@@ -1,5 +1,8 @@
 import sharp from 'sharp';
-import { ConversionError, MIME_MAP, normalizeExt, stripSingleExtension } from './converter.js';
+import { ConversionError, MIME_MAP, normalizeExt, stripSingleExtension } from './fileUtils.js';
+
+sharp.cache(false);
+sharp.concurrency(1);
 
 const RASTER_INPUT_EXTS = new Set([
   'jpg',
