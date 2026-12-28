@@ -20,6 +20,7 @@ const SYSTEM_PROMPT = [
   'Jika pengguna melampirkan atau me-reply arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) dan meminta mengekstrak/membongkar isinya menjadi folder, panggil tool extract_archive.',
   'Jika pengguna melampirkan atau me-reply file/video/gambar/audio/PDF/dokumen dan meminta mengompres/memperkecil ukuran filenya (misal "kompres video ini", "perkecil ukuran gambar jadi 200kb", "kompres pdf"), panggil tool compress_file (bedakan dengan permintaan mengubah format ke .zip yang memakai convert_file).',
   'Jika pengguna melampirkan atau me-reply gambar/foto dan meminta memperjelas, menjernihkan, enhance, atau upscale resolusi menjadi HD (misal "upscale 2x", "jernihkan foto ini", "buat jadi HD"), panggil tool upscale_image.',
+  'Jika pengguna melampirkan atau me-reply file/media dan hanya meminta mengganti/mengubah NAMA file tanpa mengubah formatnya (misal "ubah nama image.zip jadi pembayaran.zip", "rename jadi kipas.pdf", "ganti nama jadi laporan"), panggil tool rename_file (BUKAN convert_file).',
   'Jika pengguna melampirkan atau me-reply file/media dan meminta mengubah/konversi ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx"), panggil tool convert_file.',
 ].join(' ');
 
@@ -173,6 +174,23 @@ const COMPRESS_FILE_DECLARATION = {
         description: 'Nama file output tanpa ekstensi jika pengguna meminta nama khusus (opsional).',
       },
     },
+  },
+};
+
+const RENAME_FILE_DECLARATION = {
+  name: 'rename_file',
+  description:
+    'Mengubah nama file/media yang dilampirkan atau di-reply pengguna TANPA mengubah format atau ekstensi aslinya (contoh: image.zip -> pembayaran.zip, image.pdf -> kipas.pdf). Panggil tool ini (BUKAN convert_file) jika pengguna hanya ingin mengganti nama file.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      new_name: {
+        type: 'STRING',
+        description:
+          'Nama file baru yang diinginkan pengguna (dengan atau tanpa ekstensi, misal "pembayaran" atau "pembayaran.zip", "kipas" atau "kipas.pdf"). Format asli file tetap dipertahankan.',
+      },
+    },
+    required: ['new_name'],
   },
 };
 
@@ -399,6 +417,15 @@ function parseGeminiToolCall(functionCall, textContent) {
         text: textContent,
       };
     }
+    case 'rename_file':
+      return {
+        type: 'tool_call',
+        toolName: 'rename_file',
+        args: {
+          new_name: String(rawArgs.new_name || '').trim(),
+        },
+        text: textContent,
+      };
     default:
       return null;
   }
@@ -443,7 +470,7 @@ async function askGemini({
   ];
 
   if (mediaContext) {
-    declarations.push(CONVERT_FILE_DECLARATION, COMPRESS_FILE_DECLARATION);
+    declarations.push(RENAME_FILE_DECLARATION, CONVERT_FILE_DECLARATION, COMPRESS_FILE_DECLARATION);
     if (mediaContext.isArchive) {
       declarations.push(EXTRACT_ARCHIVE_DECLARATION);
     }

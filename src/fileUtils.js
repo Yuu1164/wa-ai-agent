@@ -170,6 +170,64 @@ function extractExtFromFileName(fileName = '', mimetype = '') {
 }
 
 /**
+ * Membangun nama file baru sambil MEMPERTAHANKAN format/ekstensi asli file (misal image.zip -> pembayaran.zip).
+ */
+function buildRenamedFileName(rawNewName, originalExt = '', originalFileName = '') {
+  const sanitized = String(rawNewName || '')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 180)
+    .replace(/[.\s]+$/g, '');
+
+  if (!sanitized) {
+    throw new ConversionError(
+      'Sebutkan nama file baru yang diinginkan (misal `/rename pembayaran` atau _"ubah nama file ini jadi kipas"_).'
+    );
+  }
+
+  const lowerOrigName = String(originalFileName || '').trim().toLowerCase();
+  let origSuffix = '';
+  if (lowerOrigName.endsWith('.tar.gz')) {
+    origSuffix = 'tar.gz';
+  } else if (lowerOrigName.endsWith('.tgz')) {
+    origSuffix = 'tgz';
+  } else {
+    const dotIdx = lowerOrigName.lastIndexOf('.');
+    if (dotIdx >= 0 && dotIdx < lowerOrigName.length - 1) {
+      origSuffix = lowerOrigName.slice(dotIdx + 1);
+    } else {
+      origSuffix = normalizeExt(originalExt);
+    }
+  }
+
+  if (!origSuffix) {
+    return sanitized;
+  }
+
+  let extRegex;
+  if (origSuffix === 'tar.gz' || origSuffix === 'tgz') {
+    extRegex = /\.(?:tar\.gz|tgz)$/i;
+  } else if (origSuffix === 'jpg' || origSuffix === 'jpeg') {
+    extRegex = /\.(?:jpe?g)$/i;
+  } else if (origSuffix === 'tif' || origSuffix === 'tiff') {
+    extRegex = /\.(?:tiff?)$/i;
+  } else {
+    extRegex = new RegExp(`\\.${origSuffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  }
+
+  const cleanBase = sanitized.replace(extRegex, '').replace(/[.\s]+$/g, '').trim();
+  if (!cleanBase) {
+    throw new ConversionError(
+      'Nama file baru tidak boleh kosong. Contoh: `/rename pembayaran` atau `/rename kipas`.'
+    );
+  }
+
+  return `${cleanBase}.${origSuffix}`;
+}
+
+/**
  * Mengembalikan ringkasan kategori format konversi yang didukung untuk pesan bantuan WhatsApp.
  */
 function getSupportedFormatsSummary() {
@@ -194,5 +252,6 @@ export {
   normalizeExt,
   stripSingleExtension,
   extractExtFromFileName,
+  buildRenamedFileName,
   getSupportedFormatsSummary,
 };

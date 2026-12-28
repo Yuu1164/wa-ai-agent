@@ -35,8 +35,11 @@ import {
 import { askGemini } from './gemini.js';
 import {
   ConversionError,
+  MIME_MAP,
+  normalizeExt,
   extractExtFromFileName,
   stripSingleExtension,
+  buildRenamedFileName,
   getSupportedFormatsSummary,
 } from './fileUtils.js';
 
@@ -541,6 +544,21 @@ function parseConvertCommand(text) {
 }
 
 /**
+ * Mem-parsing perintah ganti nama file (/rename <nama baru>, /gantinama <nama>, /ubahnama <nama>).
+ */
+function parseRenameCommand(text) {
+  const trimmed = (text || '').trim();
+  const match = trimmed.match(/^\/(?:rename|gantinama|ubahnama)(?:\s+(.+))?$/i);
+  if (!match) {
+    return { isCommand: false, newName: '' };
+  }
+
+  let newName = (match[1] || '').trim();
+  newName = newName.replace(/^(?:jadi|menjadi|ke|to)\s+/i, '').trim();
+  return { isCommand: true, newName };
+}
+
+/**
  * Mem-parsing perintah ekstraksi arsip (/extract, /ekstrak, /unzip).
  */
 function parseExtractCommand(text) {
@@ -1010,6 +1028,15 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
 
   const { mediaInfo, targetDownloadMsg } = mediaTarget;
 
+  // Fallback jika pengguna/AI mengirim output_name dengan format sama (mis. ubah image.pdf jadi kipas.pdf)
+  if (
+    outputName &&
+    normalizeExt(mediaInfo.ext) &&
+    normalizeExt(mediaInfo.ext) === normalizeExt(targetFormat)
+  ) {
+    return handleRenameCommand(sock, msg, mediaTarget, chatJid, outputName);
+  }
+
   if (mediaInfo.fileLength > MAX_CONVERT_INPUT_BYTES) {
     await sock.sendMessage(
       chatJid,
@@ -1054,6 +1081,89 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
 
     console.log(`[CONVERT] Sukses | ${mediaInfo.ext} -> ${result.ext} | file=${result.fileName} | size=${result.buffer.length}B`);
     return { sent: true, summary: result.summary, fileName: result.fileName };
+  } catch (err) {
+    if (err instanceof ConversionError) {
+      await sock.sendMessage(chatJid, { text: err.userMessage }, { quoted: msg });
+      return { sent: false, errorMessage: err.userMessage };
+    }
+    throw err;
+  } finally {
+    await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
+  }
+}
+
+/**
+ * 9b2. Mengganti nama file tanpa mengubah isi ataupun format/ekstensi aslinya.
+ */
+async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) {
+  if (!mediaTarget) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text:
+          'Cara pakai *Ganti Nama File* (format tetap sama):\n' +
+          '1. Kirim atau *reply* file apa saja dengan `/rename <nama baru>` (misal `/rename pembayaran` atau `/rename kipas.pdf`), *atau*\n' +
+          '2. Chat biasa ke AI sambil kirim/reply file: _"ubah nama file ini jadi pembayaran.zip"_.',
+      },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  const trimmedNewName = String(rawNewName || '').trim();
+  if (!trimmedNewName) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: 'Sebutkan nama file barunya ya, misalnya `/rename pembayaran` atau `/rename kipas`. Format file asli tidak akan berubah.',
+      },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  const { mediaInfo, targetDownloadMsg } = mediaTarget;
+  if (mediaInfo.fileLength > MAX_CONVERT_INPUT_BYTES) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Ukuran file terlalu besar untuk diproses (maksimal 20 MB).' },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  await sock.sendPresenceUpdate('composing', chatJid);
+
+  try {
+    const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
+    if (mediaBuffer.length > MAX_CONVERT_INPUT_BYTES) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Ukuran file terlalu besar untuk diproses (maksimal 20 MB).' },
+        { quoted: msg }
+      );
+      return { sent: false };
+    }
+
+    const origExt = normalizeExt(mediaInfo.ext || mediaInfo.inputExt);
+    const newFileName = buildRenamedFileName(trimmedNewName, origExt, mediaInfo.fileName);
+    const mimetype = mediaInfo.mimetype || MIME_MAP[origExt] || 'application/octet-stream';
+    const formatNote = origExt ? ` (format *.${origExt}* tetap sama)` : '';
+    const summary = `Berhasil mengubah nama file: *${mediaInfo.fileName}* -> *${newFileName}*${formatNote}`;
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        document: mediaBuffer,
+        fileName: newFileName,
+        mimetype,
+        caption: summary,
+      },
+      { quoted: msg }
+    );
+
+    console.log(`[RENAME] Sukses | ${mediaInfo.fileName} -> ${newFileName} | size=${mediaBuffer.length}B`);
+    return { sent: true, summary, fileName: newFileName };
   } catch (err) {
     if (err instanceof ConversionError) {
       await sock.sendMessage(chatJid, { text: err.userMessage }, { quoted: msg });
@@ -1481,6 +1591,13 @@ async function tryHandleUtilityCommand(
     return true;
   }
 
+  const renameCmd = parseRenameCommand(text);
+  if (renameCmd.isCommand) {
+    console.log(`[RENAME] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
+    await handleRenameCommand(sock, msg, mediaTarget, chatJid, renameCmd.newName);
+    return true;
+  }
+
   if (parseExtractCommand(text)) {
     console.log(`[EXTRACT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
     await handleExtractCommand(sock, msg, mediaTarget, chatJid);
@@ -1791,6 +1908,7 @@ async function startWhatsAppBot() {
                 '• *Catatan Pribadi:* Ketik `catatan`, `/catatan`, `/catat <isi>`, `/catatan edit <no> <isi>`, `/catatan hapus <no>`, atau chat biasa _"mau buat catatan: ..."_\n' +
                 '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 0-30`, atau chat biasa ke AI (sinkron hingga 30 detik)\n' +
                 '• *File Converter:* Kirim/reply file lalu ketik `/convert <format>` (nama file asli dipertahankan) atau chat biasa ke AI (`/formats` untuk daftar lengkap)\n' +
+                '• *Ganti Nama File:* Kirim/reply file apa saja dengan `/rename <nama baru>` (atau chat AI _"ubah nama jadi pembayaran"_) tanpa mengubah format file\n' +
                 '• *Ekstrak Arsip:* Kirim/reply `.zip`/`.tar`/`.gz`/`.tar.gz`/`.7z`/`.rar` dengan `/extract` (atau chat AI) -> dibuka ke folder sesuai nama arsip\n' +
                 '• *Kompres Ukuran File:* Kirim/reply gambar, video, audio, PDF, DOCX/XLSX/PPTX lalu ketik `/compress` (bisa tambah `ringan`/`ekstrem` atau `200kb`/`2mb`)\n' +
                 '• *Enhance / Upscale HD:* Kirim/reply foto dengan `/upscale` (`2x`/`3x`/`4x` + `foto`/`anime`/`tajam`) atau chat AI\n' +
@@ -1981,6 +2099,17 @@ async function startWhatsAppBot() {
               'model',
               result.hasSound ? '[Membuat dan mengirim stiker bersuara]' : '[Membuat dan mengirim stiker]'
             );
+          }
+        } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'rename_file' && mediaTarget) {
+          const newName = String(aiResult.args?.new_name || '');
+          console.log(
+            `[AI-RENAME] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | orig=${mediaTarget.mediaInfo.fileName} -> ${newName}`
+          );
+
+          const result = await handleRenameCommand(sock, msg, mediaTarget, chatJid, newName);
+          if (result.sent) {
+            await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
+            await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
           }
         } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'convert_file' && mediaTarget) {
           const targetFmt = String(aiResult.args?.target_format || '');
