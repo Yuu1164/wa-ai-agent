@@ -596,8 +596,8 @@ async function handleStickerCommand(
       {
         text:
           'Cara pakai pembuat stiker:\n' +
-          '1. Kirim atau *reply* gambar/GIF/video (maks 60 detik) dengan `/sticker`, `/stikersuara`, atau `/stikersuara 1-29`, *atau*\n' +
-          '2. Langsung chat AI sambil kirim/reply video, misal: _"buatin stiker bersuara dari detik 1-29"_ (durasi visual & suara sinkron hingga 30 detik).',
+          '1. Kirim atau *reply* gambar/GIF/video (maks 60 detik) dengan `/sticker`, `/stikersuara`, atau `/stikersuara 0-30`, *atau*\n' +
+          '2. Langsung chat AI sambil kirim/reply video, misal: _"buatin stiker bersuara maksimal 30 detik"_ (durasi visual & suara sinkron hingga 30 detik).',
       },
       { quoted: msg }
     );
@@ -671,6 +671,7 @@ async function handleStickerCommand(
       withSound: wantSound,
       startSeconds: safeStartSec,
       durationSeconds,
+      videoDurationSeconds: mediaInfo.seconds,
     });
 
     const stickerPayload = {
@@ -1029,7 +1030,7 @@ async function startWhatsAppBot() {
                 '*Menu BotPromeks AI*\n\n' +
                 '• *Chat AI (DM):* Langsung kirim pesan (khusus Owner)\n' +
                 '• *Chat AI (Grup):* Pakai `/ai <pertanyaan>`, tag `@BotPromeks`, ketik `@bot`, atau *reply* pesan bot\n' +
-                '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 1-29`, atau chat biasa ke AI (durasi visual & suara sinkron hingga 30 detik)\n' +
+                '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 0-30`, atau chat biasa ke AI (durasi visual & suara sinkron hingga 30 detik)\n' +
                 '• *File Converter:* Kirim/reply file lalu ketik `/convert <format>` (misal `/convert pdf`, `/convert mp3`) atau chat biasa ke AI (ketik `/formats` untuk daftar lengkap)\n' +
                 '• *Hapus Memori:* Ketik `/reset` (atau `/ai reset` di grup)',
             },

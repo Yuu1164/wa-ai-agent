@@ -9,7 +9,7 @@ const SYSTEM_PROMPT = [
   'Gunakan bahasa Indonesia yang natural (atau ikuti bahasa yang dipakai pengguna).',
   'Jika berada di dalam grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang berbicara.',
   'Hindari format tabel Markdown yang lebar karena sulit dibaca di WhatsApp; gunakan poin singkat jika perlu.',
-  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15", "detik 1-29", atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
+  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15", "detik 0-30", "maksimal", atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
   'Jika pengguna melampirkan atau me-reply file/media (dokumen, gambar, audio, video, spreadsheet, presentasi, arsip, data/kode, database, font, atau model 3D) dan meminta mengubah/konversi format file ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx", "kompres ke zip"), panggil tool convert_file (berbeda dengan create_sticker yang khusus membuat stiker WhatsApp).',
 ].join(' ');
 
@@ -34,7 +34,7 @@ const CREATE_STICKER_DECLARATION = {
       duration_seconds: {
         type: 'NUMBER',
         description:
-          'Lama potongan audio stiker dalam detik (1 sampai 30, default 6). Jika pengguna menyebut rentang seperti "detik 1-29" atau "0:20 sampai 0:26", hitung selisihnya (misal 28 atau 6) dan JANGAN potong ke 10 jika pengguna meminta 11-30 detik. Kosongkan atau isi 6 jika tidak disebutkan.',
+          'Lama potongan stiker (visual dan audio selalu sinkron) dalam detik (1 sampai 30, default 30 atau penuh sesuai durasi video hingga maks 30 detik). Jika pengguna meminta "maksimal", "full", atau tidak menyebut durasi spesifik, isi 30 atau kosongkan agar memakai durasi penuh hingga 30 detik. Jika pengguna menyebut rentang seperti "detik 0-30" atau "0:10 sampai 0:25", hitung selisihnya (misal 30 atau 15) dan JANGAN potong ke 6 atau 10.',
       },
     },
     required: ['with_sound'],
