@@ -32,7 +32,7 @@ import {
   getMessage,
   resolveReplyChain,
 } from './replyChain.js';
-import { askGemini } from './gemini.js';
+import { askGemini, generateWaitingReply, sanitizeNaturalWhatsAppText } from './gemini.js';
 import {
   ConversionError,
   MIME_MAP,
@@ -870,6 +870,33 @@ async function downloadMediaWithRetry(sock, targetMsg, retries = 2) {
 }
 
 /**
+ * Mengirim balasan tunggu singkat yang dinamis (dari AI tool call atau generasi Gemini tanpa template tetap)
+ * sebelum mengunduh dan memproses media/file.
+ */
+async function sendProcessingAck(
+  sock,
+  msg,
+  chatJid,
+  { waitingReply = '', action, userMessage = '', senderName = '', mediaDesc = '', detail = '' } = {}
+) {
+  const prebuilt = sanitizeNaturalWhatsAppText(waitingReply || '');
+  const ackText =
+    prebuilt ||
+    (await generateWaitingReply({
+      action,
+      userMessage,
+      senderName,
+      mediaDesc,
+      detail,
+    }));
+
+  if (ackText) {
+    await sock.sendMessage(chatJid, { text: ackText }, { quoted: msg }).catch(() => {});
+  }
+  await sock.sendPresenceUpdate('composing', chatJid).catch(() => {});
+}
+
+/**
  * 9. Menangani pembuatan stiker (dari perintah /sticker, /stikersuara, atau tool call AI)
  */
 async function handleStickerCommand(
@@ -877,7 +904,15 @@ async function handleStickerCommand(
   msg,
   mediaTarget,
   chatJid,
-  { withSound = null, explicitSoundRequest = false, startSeconds = 0, durationSeconds = null } = {}
+  {
+    withSound = null,
+    explicitSoundRequest = false,
+    startSeconds = 0,
+    durationSeconds = null,
+    waitingReply = '',
+    userMessage = '',
+    senderName = '',
+  } = {}
 ) {
   if (!mediaTarget || !mediaTarget.mediaInfo?.canMakeSticker) {
     await sock.sendMessage(
@@ -933,6 +968,18 @@ async function handleStickerCommand(
     withSound === null ? mediaInfo.canHaveSound : Boolean(withSound && mediaInfo.canHaveSound);
 
   await sock.sendPresenceUpdate('composing', chatJid);
+  await sendProcessingAck(sock, msg, chatJid, {
+    waitingReply,
+    action: wantSound ? 'membuat stiker bersuara' : mediaInfo.isAnimated ? 'membuat stiker bergerak' : 'membuat stiker',
+    userMessage,
+    senderName,
+    mediaDesc: mediaInfo.kind || 'media',
+    detail: durationSeconds
+      ? `durasi ${durationSeconds} detik`
+      : mediaInfo.seconds
+        ? `video ${mediaInfo.seconds} detik`
+        : '',
+  });
 
   try {
     // Unduh media dari server WhatsApp menggunakan jalur IPv4
@@ -1003,7 +1050,15 @@ async function handleStickerCommand(
 /**
  * 9b. Menangani konversi format file (/convert <format> atau tool call AI convert_file).
  */
-async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFormat, outputName = '') {
+async function handleConvertCommand(
+  sock,
+  msg,
+  mediaTarget,
+  chatJid,
+  targetFormat,
+  outputName = '',
+  { waitingReply = '', userMessage = '', senderName = '' } = {}
+) {
   if (!mediaTarget) {
     await sock.sendMessage(
       chatJid,
@@ -1040,7 +1095,11 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
     normalizeExt(mediaInfo.ext) &&
     normalizeExt(mediaInfo.ext) === normalizeExt(targetFormat)
   ) {
-    return handleRenameCommand(sock, msg, mediaTarget, chatJid, outputName);
+    return handleRenameCommand(sock, msg, mediaTarget, chatJid, outputName, {
+      waitingReply,
+      userMessage,
+      senderName,
+    });
   }
 
   if (mediaInfo.fileLength > MAX_CONVERT_INPUT_BYTES) {
@@ -1053,6 +1112,14 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
   }
 
   await sock.sendPresenceUpdate('composing', chatJid);
+  await sendProcessingAck(sock, msg, chatJid, {
+    waitingReply,
+    action: 'mengonversi file',
+    userMessage,
+    senderName,
+    mediaDesc: mediaInfo.fileName || mediaInfo.ext || mediaInfo.kind || 'file',
+    detail: `ke format .${normalizeExt(targetFormat)}`,
+  });
 
   try {
     const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
@@ -1101,7 +1168,14 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
 /**
  * 9b2. Mengganti nama file tanpa mengubah isi ataupun format/ekstensi aslinya.
  */
-async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) {
+async function handleRenameCommand(
+  sock,
+  msg,
+  mediaTarget,
+  chatJid,
+  rawNewName,
+  { waitingReply = '', userMessage = '', senderName = '' } = {}
+) {
   if (!mediaTarget) {
     await sock.sendMessage(
       chatJid,
@@ -1139,6 +1213,14 @@ async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) 
   }
 
   await sock.sendPresenceUpdate('composing', chatJid);
+  await sendProcessingAck(sock, msg, chatJid, {
+    waitingReply,
+    action: 'mengganti nama file',
+    userMessage,
+    senderName,
+    mediaDesc: mediaInfo.fileName || 'file',
+    detail: `menjadi ${trimmedNewName}`,
+  });
 
   try {
     const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
@@ -1184,7 +1266,13 @@ async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) 
 /**
  * 9c. Menangani ekstraksi arsip (/extract, /ekstrak, /unzip) menjadi folder bernama sama.
  */
-async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
+async function handleExtractCommand(
+  sock,
+  msg,
+  mediaTarget,
+  chatJid,
+  { waitingReply = '', userMessage = '', senderName = '' } = {}
+) {
   if (!mediaTarget) {
     await sock.sendMessage(
       chatJid,
@@ -1219,6 +1307,13 @@ async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
   }
 
   await sock.sendPresenceUpdate('composing', chatJid);
+  await sendProcessingAck(sock, msg, chatJid, {
+    waitingReply,
+    action: 'mengekstrak arsip',
+    userMessage,
+    senderName,
+    mediaDesc: mediaInfo.fileName || 'arsip',
+  });
 
   try {
     const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
@@ -1295,7 +1390,14 @@ async function handleCompressCommand(
   msg,
   mediaTarget,
   chatJid,
-  { level = 'medium', targetSizeKb = null, outputName = '' } = {}
+  {
+    level = 'medium',
+    targetSizeKb = null,
+    outputName = '',
+    waitingReply = '',
+    userMessage = '',
+    senderName = '',
+  } = {}
 ) {
   if (!mediaTarget) {
     await sock.sendMessage(
@@ -1322,6 +1424,14 @@ async function handleCompressCommand(
   }
 
   await sock.sendPresenceUpdate('composing', chatJid);
+  await sendProcessingAck(sock, msg, chatJid, {
+    waitingReply,
+    action: 'mengompres file',
+    userMessage,
+    senderName,
+    mediaDesc: mediaInfo.fileName || mediaInfo.kind || 'file',
+    detail: targetSizeKb ? `target sekitar ${targetSizeKb} KB` : `level ${level}`,
+  });
 
   try {
     const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
@@ -1377,7 +1487,14 @@ async function handleUpscaleCommand(
   msg,
   mediaTarget,
   chatJid,
-  { scale = 2, mode = 'auto', outputName = '' } = {}
+  {
+    scale = 2,
+    mode = 'auto',
+    outputName = '',
+    waitingReply = '',
+    userMessage = '',
+    senderName = '',
+  } = {}
 ) {
   if (!mediaTarget) {
     await sock.sendMessage(
@@ -1414,6 +1531,14 @@ async function handleUpscaleCommand(
   }
 
   await sock.sendPresenceUpdate('composing', chatJid);
+  await sendProcessingAck(sock, msg, chatJid, {
+    waitingReply,
+    action: 'memperjelas dan upscale foto',
+    userMessage,
+    senderName,
+    mediaDesc: mediaInfo.fileName || 'foto',
+    detail: `${scale}x mode ${mode}`,
+  });
 
   try {
     const mediaBuffer = await downloadMediaWithRetry(sock, targetDownloadMsg, 2);
@@ -1582,6 +1707,8 @@ async function tryHandleUtilityCommand(
       explicitSoundRequest: stickerCmd.explicitSoundRequest,
       startSeconds: stickerCmd.startSeconds,
       durationSeconds: stickerCmd.durationSeconds,
+      userMessage: text,
+      senderName,
     });
     return true;
   }
@@ -1593,20 +1720,29 @@ async function tryHandleUtilityCommand(
   }
   if (convertCmd.isCommand) {
     console.log(`[CONVERT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
-    await handleConvertCommand(sock, msg, mediaTarget, chatJid, convertCmd.targetFormat, convertCmd.outputName);
+    await handleConvertCommand(sock, msg, mediaTarget, chatJid, convertCmd.targetFormat, convertCmd.outputName, {
+      userMessage: text,
+      senderName,
+    });
     return true;
   }
 
   const renameCmd = parseRenameCommand(text);
   if (renameCmd.isCommand) {
     console.log(`[RENAME] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
-    await handleRenameCommand(sock, msg, mediaTarget, chatJid, renameCmd.newName);
+    await handleRenameCommand(sock, msg, mediaTarget, chatJid, renameCmd.newName, {
+      userMessage: text,
+      senderName,
+    });
     return true;
   }
 
   if (parseExtractCommand(text)) {
     console.log(`[EXTRACT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} meminta ${text}`);
-    await handleExtractCommand(sock, msg, mediaTarget, chatJid);
+    await handleExtractCommand(sock, msg, mediaTarget, chatJid, {
+      userMessage: text,
+      senderName,
+    });
     return true;
   }
 
@@ -1616,6 +1752,8 @@ async function tryHandleUtilityCommand(
     await handleCompressCommand(sock, msg, mediaTarget, chatJid, {
       level: compressCmd.level,
       targetSizeKb: compressCmd.targetSizeKb,
+      userMessage: text,
+      senderName,
     });
     return true;
   }
@@ -1626,6 +1764,8 @@ async function tryHandleUtilityCommand(
     await handleUpscaleCommand(sock, msg, mediaTarget, chatJid, {
       scale: upscaleCmd.scale,
       mode: upscaleCmd.mode,
+      userMessage: text,
+      senderName,
     });
     return true;
   }
@@ -2093,6 +2233,9 @@ async function startWhatsAppBot() {
             explicitSoundRequest: wantSound,
             startSeconds: startSec,
             durationSeconds: durSec,
+            waitingReply: aiResult.waitingReply || '',
+            userMessage: promptText,
+            senderName,
           });
 
           if (result.sent) {
@@ -2110,7 +2253,11 @@ async function startWhatsAppBot() {
             `[AI-RENAME] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | orig=${mediaTarget.mediaInfo.fileName} -> ${newName}`
           );
 
-          const result = await handleRenameCommand(sock, msg, mediaTarget, chatJid, newName);
+          const result = await handleRenameCommand(sock, msg, mediaTarget, chatJid, newName, {
+            waitingReply: aiResult.waitingReply || '',
+            userMessage: promptText,
+            senderName,
+          });
           if (result.sent) {
             await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
@@ -2122,7 +2269,11 @@ async function startWhatsAppBot() {
             `[AI-CONVERT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | src=${mediaTarget.mediaInfo.ext || mediaTarget.mediaInfo.kind} -> ${targetFmt}`
           );
 
-          const result = await handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFmt, outputName);
+          const result = await handleConvertCommand(sock, msg, mediaTarget, chatJid, targetFmt, outputName, {
+            waitingReply: aiResult.waitingReply || '',
+            userMessage: promptText,
+            senderName,
+          });
           if (result.sent) {
             await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
@@ -2131,7 +2282,11 @@ async function startWhatsAppBot() {
           console.log(
             `[AI-EXTRACT] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | archive=${mediaTarget.mediaInfo.fileName}`
           );
-          const result = await handleExtractCommand(sock, msg, mediaTarget, chatJid);
+          const result = await handleExtractCommand(sock, msg, mediaTarget, chatJid, {
+            waitingReply: aiResult.waitingReply || '',
+            userMessage: promptText,
+            senderName,
+          });
           if (result.sent) {
             await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
             await saveMessage(chatJid, 'AI Bot', 'model', `[${result.summary}]`);
@@ -2144,6 +2299,9 @@ async function startWhatsAppBot() {
             level: aiResult.args?.level || 'medium',
             targetSizeKb: aiResult.args?.target_size_kb ?? null,
             outputName: aiResult.args?.output_name || '',
+            waitingReply: aiResult.waitingReply || '',
+            userMessage: promptText,
+            senderName,
           });
           if (result.sent) {
             await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
@@ -2157,6 +2315,9 @@ async function startWhatsAppBot() {
             scale: aiResult.args?.scale || 2,
             mode: aiResult.args?.mode || 'auto',
             outputName: aiResult.args?.output_name || '',
+            waitingReply: aiResult.waitingReply || '',
+            userMessage: promptText,
+            senderName,
           });
           if (result.sent) {
             await saveMessage(chatJid, senderName, 'user', userTurnForMemory);

@@ -24,6 +24,7 @@ const SYSTEM_PROMPT = [
   'Jika ada lampiran catatan pribadi pengguna di bagian bawah instruksi ini, gunakan seperlunya saat relevan. Jangan pernah mengakses, menebak, atau membagikan catatan milik orang lain.',
   'Jika pengguna me-reply pesan atau rangkaian pesan ([Pesan yang Di-reply pengguna] atau [Konteks Rantai Reply]), baca urutannya dari paling awal (#1) sampai terbaru agar nyambung dengan konteksnya.',
   'Aturan pemanggilan tool:',
+  '- Setiap memanggil tool pemrosesan media atau file (create_sticker, convert_file, rename_file, extract_archive, compress_file, upscale_image), WAJIB isi parameter waiting_reply dengan 1 kalimat pendek yang natural, santai, dan bervariasi sesuai kondisi/permintaan pengguna untuk bilang tunggu sebentar sebelum proses dijalankan (jangan memakai kalimat template tetap yang selalu sama).',
   '- Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna baru bilang "mau buat catatan" tanpa isi, tanya dulu isi yang mau dicatat.',
   '- Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil list_notes (atau langsung jawab dari daftar catatannya kalau dia bertanya soal isi tertentu). Untuk mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
   '- Jika pengguna mengirim atau me-reply media (gambar, GIF, atau video) dan minta dibuatkan stiker (biasa atau bersuara), panggil create_sticker dan jangan bilang tidak bisa memproses media. Jika ada info waktu mulai atau rentang potongan (misal "dari detik ke-15", "detik 0-30", "maksimal", "ambil 0:20 sampai 0:26"), isi start_seconds dan duration_seconds.',
@@ -146,6 +147,13 @@ const DELETE_NOTE_DECLARATION = {
   },
 };
 
+// --- Properti bersama untuk balasan tunggu dinamis sebelum proses media/file ---
+const WAITING_REPLY_PROPERTY = {
+  type: 'STRING',
+  description:
+    'Balasan singkat 1 kalimat pendek (teks polos tanpa markdown atau emoji berlebihan) untuk bilang tunggu sebentar sebelum file/media mulai diproses. Variasikan kata-katanya secara natural sesuai gaya bicara pengguna, jenis file/media, dan pekerjaannya; jangan memakai kalimat template kaku yang sama berulang kali.',
+};
+
 // --- Tool Media & File ---
 const CREATE_STICKER_DECLARATION = {
   name: 'create_sticker',
@@ -169,8 +177,9 @@ const CREATE_STICKER_DECLARATION = {
         description:
           'Lama potongan stiker (visual dan audio selalu sinkron) dalam detik (1 sampai 30, default 30 atau penuh sesuai durasi video hingga maks 30 detik). Jika pengguna meminta "maksimal", "full", atau tidak menyebut durasi spesifik, isi 30 atau kosongkan agar memakai durasi penuh hingga 30 detik. Jika pengguna menyebut rentang seperti "detik 0-30" atau "0:10 sampai 0:25", hitung selisihnya (misal 30 atau 15) dan JANGAN potong ke 6 atau 10.',
       },
+      waiting_reply: WAITING_REPLY_PROPERTY,
     },
-    required: ['with_sound'],
+    required: ['with_sound', 'waiting_reply'],
   },
 };
 
@@ -191,8 +200,9 @@ const CONVERT_FILE_DECLARATION = {
         description:
           'Nama file hasil tanpa ekstensi, HANYA diisi jika pengguna secara eksplisit memberi nama file baru (misal "namakan fotogua"); kosongkan agar memakai nama asli file.',
       },
+      waiting_reply: WAITING_REPLY_PROPERTY,
     },
-    required: ['target_format'],
+    required: ['target_format', 'waiting_reply'],
   },
 };
 
@@ -200,6 +210,13 @@ const EXTRACT_ARCHIVE_DECLARATION = {
   name: 'extract_archive',
   description:
     'Mengekstrak/membuka isi file arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) ke folder bernama sesuai nama file arsip aslinya lalu mengirimkan struktur folder beserta file di dalamnya.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      waiting_reply: WAITING_REPLY_PROPERTY,
+    },
+    required: ['waiting_reply'],
+  },
 };
 
 const COMPRESS_FILE_DECLARATION = {
@@ -221,7 +238,9 @@ const COMPRESS_FILE_DECLARATION = {
         type: 'STRING',
         description: 'Nama file output tanpa ekstensi jika pengguna meminta nama khusus (opsional).',
       },
+      waiting_reply: WAITING_REPLY_PROPERTY,
     },
+    required: ['waiting_reply'],
   },
 };
 
@@ -237,8 +256,9 @@ const RENAME_FILE_DECLARATION = {
         description:
           'Nama file baru yang diinginkan pengguna (dengan atau tanpa ekstensi, misal "pembayaran" atau "pembayaran.zip", "kipas" atau "kipas.pdf"). Format asli file tetap dipertahankan.',
       },
+      waiting_reply: WAITING_REPLY_PROPERTY,
     },
-    required: ['new_name'],
+    required: ['new_name', 'waiting_reply'],
   },
 };
 
@@ -261,7 +281,9 @@ const UPSCALE_IMAGE_DECLARATION = {
         type: 'STRING',
         description: 'Nama file output tanpa ekstensi jika pengguna meminta nama khusus (opsional).',
       },
+      waiting_reply: WAITING_REPLY_PROPERTY,
     },
+    required: ['waiting_reply'],
   },
 };
 
@@ -358,6 +380,7 @@ function buildGeminiContents(
 function parseGeminiToolCall(functionCall, textContent) {
   const toolName = functionCall?.name;
   const rawArgs = functionCall?.args || {};
+  const waitingReply = sanitizeNaturalWhatsAppText(rawArgs.waiting_reply || textContent || '');
 
   switch (toolName) {
     case 'save_note':
@@ -416,6 +439,7 @@ function parseGeminiToolCall(functionCall, textContent) {
               ? parsedDuration
               : null,
         },
+        waitingReply,
         text: textContent,
       };
     }
@@ -430,6 +454,7 @@ function parseGeminiToolCall(functionCall, textContent) {
             .replace(/^\.+/, ''),
           output_name: String(rawArgs.output_name || '').trim(),
         },
+        waitingReply,
         text: textContent,
       };
     case 'extract_archive':
@@ -437,6 +462,7 @@ function parseGeminiToolCall(functionCall, textContent) {
         type: 'tool_call',
         toolName: 'extract_archive',
         args: {},
+        waitingReply,
         text: textContent,
       };
     case 'compress_file': {
@@ -449,6 +475,7 @@ function parseGeminiToolCall(functionCall, textContent) {
           target_size_kb: Number.isFinite(parsedKb) && parsedKb > 0 ? parsedKb : null,
           output_name: String(rawArgs.output_name || '').trim(),
         },
+        waitingReply,
         text: textContent,
       };
     }
@@ -462,6 +489,7 @@ function parseGeminiToolCall(functionCall, textContent) {
           mode: String(rawArgs.mode || 'auto').trim().toLowerCase(),
           output_name: String(rawArgs.output_name || '').trim(),
         },
+        waitingReply,
         text: textContent,
       };
     }
@@ -472,10 +500,92 @@ function parseGeminiToolCall(functionCall, textContent) {
         args: {
           new_name: String(rawArgs.new_name || '').trim(),
         },
+        waitingReply,
         text: textContent,
       };
     default:
       return null;
+  }
+}
+
+/**
+ * Menghasilkan 1 kalimat tunggu singkat yang dinamis & bervariasi lewat Gemini (khusus perintah slash langsung).
+ */
+async function generateWaitingReply({
+  action,
+  userMessage = '',
+  senderName = '',
+  mediaDesc = '',
+  detail = '',
+} = {}) {
+  if (!GEMINI_API_KEY) {
+    return '';
+  }
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    GEMINI_MODEL
+  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+  const contextParts = [
+    `Tugas: ${action || 'memproses file'}`,
+    mediaDesc ? `Media/file: ${mediaDesc}` : '',
+    detail ? `Detail: ${detail}` : '',
+    senderName ? `Pengguna: ${senderName}` : '',
+    userMessage ? `Pesan pengguna: ${userMessage}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const payload = {
+    system_instruction: {
+      parts: [
+        {
+          text:
+            'Buat tepat 1 kalimat sangat pendek (maksimal 14 kata) dalam bahasa Indonesia chat WhatsApp yang santai dan natural untuk bilang tunggu sebentar sebelum file/media diproses. Jangan pakai sapaan kaku/robotik, jangan pakai format *, _, `, #, atau emoji berlebihan, dan selalu variasikan susunan katanya secara organik sesuai kondisi.',
+        },
+      ],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: contextParts }],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.95,
+      maxOutputTokens: 60,
+    },
+  };
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(4500),
+    });
+
+    if (!response.ok) {
+      return '';
+    }
+
+    const data = await response.json().catch(() => ({}));
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const rawText = parts.map((part) => part.text || '').join('');
+    const sanitized = sanitizeNaturalWhatsAppText(rawText);
+    const firstLine = sanitized
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean);
+
+    if (!firstLine) {
+      return '';
+    }
+    return firstLine.length > 140 ? firstLine.slice(0, 140).trim() : firstLine;
+  } catch {
+    return '';
   }
 }
 
@@ -583,4 +693,4 @@ async function askGemini({
   };
 }
 
-export { askGemini, sanitizeNaturalWhatsAppText };
+export { askGemini, generateWaitingReply, parseGeminiToolCall, sanitizeNaturalWhatsAppText };
