@@ -20,13 +20,13 @@ const SYSTEM_PROMPT = [
   '- ekstrak isi arsip (zip, tar, gz, 7z, rar)',
   '- kompres ukuran file (foto, video, audio, pdf, dokumen)',
   '- perjelas atau perbesar resolusi foto 2x sampai 4x',
-  '- cari gambar atau meme asli di internet sesuai detail yang diminta, lalu kirim sebagai foto, stiker, atau ubah ke format file lain (png, jpg, pdf, dll)',
+  '- cari gambar, foto, atau meme asli (beserta GIF reaksi dari GIPHY/KLIPY) di internet sesuai detail dan caption yang diminta, lalu kirim sebagai foto/GIF/stiker atau ubah format filenya',
   'Jika berada di grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang bicara.',
   'Jika ada lampiran catatan pribadi pengguna di bagian bawah instruksi ini, gunakan seperlunya saat relevan. Jangan pernah mengakses, menebak, atau membagikan catatan milik orang lain.',
   'Jika pengguna me-reply pesan atau rangkaian pesan ([Pesan yang Di-reply pengguna] atau [Konteks Rantai Reply]), baca urutannya dari paling awal (#1) sampai terbaru agar nyambung dengan konteksnya.',
   'Aturan pemanggilan tool:',
   '- Setiap memanggil tool pemrosesan media atau file (create_sticker, convert_file, rename_file, extract_archive, compress_file, upscale_image, search_image), WAJIB isi parameter waiting_reply dengan 1 kalimat pendek yang natural, santai, dan bervariasi sesuai kondisi/permintaan pengguna untuk bilang tunggu sebentar sebelum proses dijalankan (jangan memakai kalimat template tetap yang selalu sama).',
-  '- Jika pengguna minta dicarikan gambar, foto, atau meme asli yang sudah ada di internet sesuai detail/deskripsinya (bukan AI generate dan bukan mengolah file yang dilampirkan), panggil tool search_image dengan search_query yang tepat, visual_detail sesuai deskripsi pengguna, dan output_format sesuai permintaan (image, sticker, png, jpg, webp, pdf, atau hd).',
+  '- Jika pengguna minta dicarikan gambar, foto, GIF, atau meme asli yang sudah ada di internet sesuai detail/deskripsinya (bukan AI generate), panggil tool search_image: apit teks/caption spesifik di dalam search_query dengan tanda kutip ganda (misal meme spongebob "maju lo jawa"), isi required_text jika ada tulisan spesifik yang wajib muncul di gambar, isi alt_query untuk kata kunci cadangan bila percobaan pertama meleset, isi prefer_gif=true bila meminta GIF/meme bergerak, dan isi next_result=true bila pengguna meminta ganti gambar lain dari pencarian sebelumnya.',
   '- Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna baru bilang "mau buat catatan" tanpa isi, tanya dulu isi yang mau dicatat.',
   '- Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil list_notes (atau langsung jawab dari daftar catatannya kalau dia bertanya soal isi tertentu). Untuk mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
   '- Jika pengguna mengirim atau me-reply media (gambar, GIF, atau video) dan minta dibuatkan stiker (biasa atau bersuara), panggil create_sticker dan jangan bilang tidak bisa memproses media. Jika ada info waktu mulai atau rentang potongan (misal "dari detik ke-15", "detik 0-30", "maksimal", "ambil 0:20 sampai 0:26"), isi start_seconds dan duration_seconds.',
@@ -292,24 +292,44 @@ const UPSCALE_IMAGE_DECLARATION = {
 const SEARCH_IMAGE_DECLARATION = {
   name: 'search_image',
   description:
-    'Mencari gambar atau meme asli yang sudah ada di internet (bukan AI generate) sesuai deskripsi/detail dari pengguna, lalu mengirimkannya dalam format yang diminta pengguna (gambar biasa, stiker WhatsApp, file PNG/JPG/WebP/PDF/ICO/GIF/BMP/TIFF, atau HD upscale). Panggil tool ini HANYA jika pengguna meminta mencarikan gambar/meme dari internet (BUKAN jika pengguna melampirkan/me-reply media sendiri untuk diolah).',
+    'Mencari gambar, meme asli (Serper/SerpApi/Brave), atau GIF meme/reaksi bergerak (GIPHY/KLIPY) yang sudah ada di internet sesuai detail dan caption dari pengguna, lalu mengirimkannya sesuai format yang diminta. Mendukung pencocokan caption tertulis dan ganti ke opsi lain (next_result).',
   parameters: {
     type: 'OBJECT',
     properties: {
       search_query: {
         type: 'STRING',
         description:
-          'Kata kunci pencarian Google Images yang ringkas, tepat, dan akurat berdasarkan detail pengguna (misal "meme tertawa tapi terluka", "meme kucing nangis jempol", "logo garuda pancasila png").',
+          'Kata kunci utama paling tajam. Jika pengguna meminta teks/caption spesifik tertulis di gambar, WAJIB apit teks caption tersebut dengan tanda kutip ganda (contoh: meme spongebob "maju lo jawa").',
+      },
+      alt_query: {
+        type: 'STRING',
+        description:
+          'Kata kunci cadangan kedua jika query pertama kurang pas (misal variasi stiker wa spongebob "maju lo jawa" atau nama template Inggris seperti "crying behind smiling mask wojak meme").',
+      },
+      required_text: {
+        type: 'STRING',
+        description:
+          'Teks atau caption PERSIS yang wajib tertulis di dalam gambar/meme (contoh: "maju lo jawa"). Kosongkan jika pengguna tidak meminta caption tertulis tertentu.',
       },
       visual_detail: {
         type: 'STRING',
         description:
-          'Ringkasan detail visual yang diminta pengguna agar gambar hasil pencarian yang dipilih benar-benar sesuai (ekspresi, objek, teks meme, warna, gaya).',
+          'Ringkasan detail visual subjek, ekspresi, dan gaya yang diinginkan pengguna agar kandidat yang terpilih benar-benar sesuai.',
+      },
+      prefer_gif: {
+        type: 'BOOLEAN',
+        description:
+          'Isi true jika pengguna meminta GIF, meme bergerak, atau reaksi animasi (memprioritaskan GIPHY/KLIPY).',
+      },
+      next_result: {
+        type: 'BOOLEAN',
+        description:
+          'Isi true jika pengguna meminta ganti gambar lain / opsi berikutnya dari pencarian sebelumnya (misal "ganti yang lain", "cari yang beda", "kurang cocok").',
       },
       output_format: {
         type: 'STRING',
         description:
-          'Format output yang diinginkan pengguna: "image" (default, kirim foto/gambar biasa), "sticker" (jadikan stiker WhatsApp), "png", "jpg", "webp", "pdf", "ico", "gif", "bmp", "tiff", atau "hd" (perjelas/upscale 2x).',
+          'Format output yang diinginkan pengguna: "image" (default), "sticker" (stiker WhatsApp), "gif", "png", "jpg", "webp", "pdf", "ico", "bmp", "tiff", atau "hd".',
       },
       output_name: {
         type: 'STRING',
@@ -543,7 +563,11 @@ function parseGeminiToolCall(functionCall, textContent) {
         toolName: 'search_image',
         args: {
           search_query: String(rawArgs.search_query || '').trim(),
+          alt_query: String(rawArgs.alt_query || '').trim(),
+          required_text: String(rawArgs.required_text || '').trim(),
           visual_detail: String(rawArgs.visual_detail || '').trim(),
+          prefer_gif: Boolean(rawArgs.prefer_gif),
+          next_result: Boolean(rawArgs.next_result),
           output_format: String(rawArgs.output_format || 'image').trim().toLowerCase(),
           output_name: String(rawArgs.output_name || '').trim(),
         },

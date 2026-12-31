@@ -56,6 +56,29 @@ const loadCompressorModule = () => (compressorModPromise ??= import('./compresso
 const loadUpscalerModule = () => (upscalerModPromise ??= import('./upscaler.js'));
 const loadImageSearchModule = () => (imageSearchModPromise ??= import('./imageSearch.js'));
 
+const MAX_RECENT_SEARCH_CHATS = 50;
+const RECENT_SEARCH_TTL_MS = 15 * 60 * 1000;
+const recentImageSearchCache = new Map();
+
+function getRecentImageSearch(chatJid) {
+  const entry = recentImageSearchCache.get(chatJid);
+  if (!entry) return null;
+  if (Date.now() - entry.updatedAt > RECENT_SEARCH_TTL_MS) {
+    recentImageSearchCache.delete(chatJid);
+    return null;
+  }
+  return entry;
+}
+
+function setRecentImageSearch(chatJid, entry) {
+  recentImageSearchCache.delete(chatJid);
+  recentImageSearchCache.set(chatJid, { ...entry, updatedAt: Date.now() });
+  if (recentImageSearchCache.size > MAX_RECENT_SEARCH_CHATS) {
+    const oldestKey = recentImageSearchCache.keys().next().value;
+    if (oldestKey) recentImageSearchCache.delete(oldestKey);
+  }
+}
+
 // --- Fix Jaringan Node.js 22 di Container Cloud (Paksa IPv4) ---
 // Mencegah error ENETUNREACH IPv6 & ETIMEDOUT saat mengunduh gambar/GIF dari mmg.whatsapp.net
 dns.setDefaultResultOrder('ipv4first');
@@ -837,13 +860,13 @@ function parseStickerCommand(text) {
 }
 
 /**
- * Mem-parsing perintah pencarian gambar atau meme internet (/cari, /meme, /img, /gambar).
+ * Mem-parsing perintah pencarian gambar, meme, atau GIF internet (/cari, /meme, /gif, /img, /gambar).
  */
 function parseImageSearchCommand(text) {
   const trimmed = (text || '').trim();
-  const match = trimmed.match(/^\/(cari(?:[_-]?gambar)?|meme|img|gambar)(?:\s+([\s\S]+))?$/i);
+  const match = trimmed.match(/^\/(cari(?:[_-]?gambar)?|meme|img|gambar|gif)(?:\s+([\s\S]+))?$/i);
   if (!match) {
-    return { isCommand: false, query: '', outputFormat: 'image' };
+    return { isCommand: false, query: '', outputFormat: 'image', preferGif: false };
   }
 
   const cmdVerb = match[1].toLowerCase();
@@ -868,6 +891,7 @@ function parseImageSearchCommand(text) {
     isCommand: true,
     query,
     outputFormat,
+    preferGif: cmdVerb === 'gif',
   };
 }
 
@@ -1632,7 +1656,11 @@ async function handleSearchImageCommand(
   chatJid,
   {
     query = '',
+    altQuery = '',
     visualDetail = '',
+    requiredText = '',
+    preferGif = false,
+    nextResult = false,
     outputFormat = 'image',
     outputName = '',
     waitingReply = '',
@@ -1640,42 +1668,118 @@ async function handleSearchImageCommand(
     senderName = '',
   } = {}
 ) {
-  const cleanQuery = String(query || '').trim();
-  if (!cleanQuery) {
+  const cached = nextResult ? getRecentImageSearch(chatJid) : null;
+  if (nextResult && !cached && !String(query || '').trim()) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Belum ada pencarian gambar sebelumnya di obrolan ini. Sebutkan gambar atau meme yang mau dicari dulu ya.' },
+      { quoted: msg }
+    );
+    return { sent: false };
+  }
+
+  const resolvedQuery = String((nextResult && cached?.query) || query || '').trim();
+  if (!resolvedQuery) {
     await sock.sendMessage(
       chatJid,
       {
         text:
           'Cara pakai Pencarian Gambar & Meme:\n' +
-          '1. Langsung chat apa saja, misal: carikan meme tertawa tapi terluka terus jadikan stiker\n' +
-          '2. Atau pakai perintah /meme <deskripsi> atau /cari <deskripsi> (bisa tambah jadi stiker / jadi png / ke pdf).',
+          '1. Langsung chat apa saja, misal: carikan meme spongebob "maju lo jawa" terus jadikan stiker\n' +
+          '2. Atau pakai perintah /meme <deskripsi>, /gif <deskripsi>, atau /cari <deskripsi> (bisa tambah jadi stiker / jadi png / ke pdf).',
       },
       { quoted: msg }
     );
     return { sent: false };
   }
 
-  const { searchAndDownloadWebImage, buildSearchBaseName, normalizeOutputFormat } =
-    await loadImageSearchModule();
-  const normalizedFormat = normalizeOutputFormat(outputFormat);
-  const cleanDetail = String(visualDetail || cleanQuery).trim();
+  const resolvedAltQuery = String((nextResult && cached?.altQuery) || altQuery || '').trim();
+  const resolvedDetail = String((nextResult && cached?.visualDetail) || visualDetail || resolvedQuery).trim();
+  const resolvedRequiredText = String((nextResult && cached?.requiredText) || requiredText || '').trim();
+  const resolvedPreferGif =
+    nextResult && cached ? Boolean(cached.preferGif || preferGif) : Boolean(preferGif);
+  const rawOutFormat =
+    nextResult && cached && (!outputFormat || outputFormat === 'image')
+      ? cached.outputFormat || 'image'
+      : outputFormat;
+  const resolvedOutName = String(outputName || (nextResult && cached?.outputName) || '').trim();
+
+  const {
+    searchAndDownloadWebImage,
+    downloadValidatedImage,
+    buildSearchBaseName,
+    normalizeOutputFormat,
+  } = await loadImageSearchModule();
+  const normalizedFormat = normalizeOutputFormat(rawOutFormat);
 
   await sock.sendPresenceUpdate('composing', chatJid);
   await sendProcessingAck(sock, msg, chatJid, {
     waitingReply,
-    action: 'mencari gambar di internet',
+    action: resolvedPreferGif ? 'mencari meme GIF di internet' : 'mencari gambar di internet',
     userMessage,
     senderName,
-    mediaDesc: cleanQuery,
+    mediaDesc: resolvedQuery,
     detail: normalizedFormat !== 'image' ? `output ${normalizedFormat}` : '',
   });
 
   try {
-    const found = await searchAndDownloadWebImage({
-      query: cleanQuery,
-      visualDetail: cleanDetail,
+    const usedUrls = new Set(cached?.usedUrls || []);
+    let found = null;
+    let candidatePool = cached?.candidates || [];
+
+    if (nextResult && cached && candidatePool.length > 0) {
+      try {
+        found = await downloadValidatedImage(
+          candidatePool,
+          {
+            matchedIndices: candidatePool.map((_, i) => i),
+            fallbackIndices: [],
+            hasStrictMatch: Boolean(cached.lastStrict),
+          },
+          { excludeUrls: [...usedUrls] }
+        );
+      } catch {
+        found = null;
+      }
+    }
+
+    if (!found) {
+      found = await searchAndDownloadWebImage({
+        query: resolvedQuery,
+        altQuery: resolvedAltQuery,
+        visualDetail: resolvedDetail,
+        requiredText: resolvedRequiredText,
+        preferGif: resolvedPreferGif,
+        excludeUrls: [...usedUrls],
+      });
+      if (Array.isArray(found.candidates) && found.candidates.length > 0) {
+        candidatePool = found.candidates;
+      }
+    }
+
+    if (found.url) usedUrls.add(found.url);
+    if (found.primaryUrl) usedUrls.add(found.primaryUrl);
+    if (found.thumbnailUrl) usedUrls.add(found.thumbnailUrl);
+
+    setRecentImageSearch(chatJid, {
+      query: resolvedQuery,
+      altQuery: resolvedAltQuery,
+      visualDetail: resolvedDetail,
+      requiredText: resolvedRequiredText,
+      preferGif: resolvedPreferGif,
+      outputFormat: normalizedFormat,
+      outputName: resolvedOutName,
+      candidates: candidatePool,
+      usedUrls: [...usedUrls],
+      lastStrict: Boolean(found.matchedStrictly),
     });
-    const baseName = stripSingleExtension(outputName || buildSearchBaseName(cleanQuery));
+
+    const mismatchNote =
+      resolvedRequiredText && !found.matchedStrictly
+        ? `Ini yang paling mendekati, belum nemu yang persis bertuliskan "${resolvedRequiredText}". Bilang aja kalau mau cari yang lain.`
+        : '';
+
+    const baseName = stripSingleExtension(resolvedOutName || buildSearchBaseName(resolvedQuery));
 
     if (normalizedFormat === 'sticker') {
       const { createWhatsAppSticker } = await loadStickerModule();
@@ -1692,9 +1796,12 @@ async function handleSearchImageCommand(
         },
         { quoted: msg }
       );
-      const summary = `Mencari "${cleanQuery}" lalu mengirimkannya sebagai stiker`;
+      if (mismatchNote) {
+        await sock.sendMessage(chatJid, { text: mismatchNote }, { quoted: msg });
+      }
+      const summary = `Mencari "${resolvedQuery}" lalu mengirimkannya sebagai stiker`;
       console.log(
-        `[IMG-SEARCH] Sukses | query="${cleanQuery}" | provider=${found.provider} | out=sticker (${stRes.stickerBuffer.length}B)`
+        `[IMG-SEARCH] Sukses | query="${resolvedQuery}" | provider=${found.provider} | strict=${found.matchedStrictly} | out=sticker (${stRes.stickerBuffer.length}B)`
       );
       return { sent: true, summary, outputFormat: 'sticker' };
     }
@@ -1713,17 +1820,44 @@ async function handleSearchImageCommand(
           document: upRes.buffer,
           fileName: upRes.fileName,
           mimetype: upRes.mimetype,
-          caption: upRes.summary,
+          caption: mismatchNote || upRes.summary,
         },
         { quoted: msg }
       );
       console.log(
-        `[IMG-SEARCH] Sukses | query="${cleanQuery}" | provider=${found.provider} | out=hd file=${upRes.fileName}`
+        `[IMG-SEARCH] Sukses | query="${resolvedQuery}" | provider=${found.provider} | strict=${found.matchedStrictly} | out=hd file=${upRes.fileName}`
       );
       return { sent: true, summary: upRes.summary, outputFormat: 'hd' };
     }
 
     if (normalizedFormat === 'image') {
+      if (found.isAnimated) {
+        try {
+          const { convertFileBuffer } = await loadConverterModule();
+          const mp4Conv = await convertFileBuffer(found.buffer, {
+            sourceExt: found.ext,
+            targetExt: 'mp4',
+            baseName,
+          });
+          await sock.sendMessage(
+            chatJid,
+            {
+              video: mp4Conv.buffer,
+              gifPlayback: true,
+              ...(mismatchNote ? { caption: mismatchNote } : {}),
+            },
+            { quoted: msg }
+          );
+          const summary = `Mencari dan mengirim GIF "${resolvedQuery}"`;
+          console.log(
+            `[IMG-SEARCH] Sukses | query="${resolvedQuery}" | provider=${found.provider} | out=gif-playback`
+          );
+          return { sent: true, summary, outputFormat: 'image' };
+        } catch {
+          // Fallback kirim sebagai gambar bila konversi ke MP4 gifPlayback gagal
+        }
+      }
+
       let imgBuffer = found.buffer;
       let imgMime = found.mimetype;
       if (found.ext === 'webp' || found.ext === 'tiff') {
@@ -1741,12 +1875,13 @@ async function handleSearchImageCommand(
         {
           image: imgBuffer,
           mimetype: imgMime,
+          ...(mismatchNote ? { caption: mismatchNote } : {}),
         },
         { quoted: msg }
       );
-      const summary = `Mencari dan mengirim gambar "${cleanQuery}" (${found.width}x${found.height})`;
+      const summary = `Mencari dan mengirim gambar "${resolvedQuery}" (${found.width}x${found.height})`;
       console.log(
-        `[IMG-SEARCH] Sukses | query="${cleanQuery}" | provider=${found.provider} | out=image (${found.width}x${found.height})`
+        `[IMG-SEARCH] Sukses | query="${resolvedQuery}" | provider=${found.provider} | strict=${found.matchedStrictly} | out=image (${found.width}x${found.height})`
       );
       return { sent: true, summary, outputFormat: 'image' };
     }
@@ -1761,12 +1896,13 @@ async function handleSearchImageCommand(
           document: found.buffer,
           fileName,
           mimetype,
+          ...(mismatchNote ? { caption: mismatchNote } : {}),
         },
         { quoted: msg }
       );
-      const summary = `Mencari "${cleanQuery}" dan mengirim file ${fileName}`;
+      const summary = `Mencari "${resolvedQuery}" dan mengirim file ${fileName}`;
       console.log(
-        `[IMG-SEARCH] Sukses | query="${cleanQuery}" | provider=${found.provider} | out=${normalizedFormat} file=${fileName}`
+        `[IMG-SEARCH] Sukses | query="${resolvedQuery}" | provider=${found.provider} | strict=${found.matchedStrictly} | out=${normalizedFormat} file=${fileName}`
       );
       return { sent: true, summary, outputFormat: normalizedFormat };
     }
@@ -1783,12 +1919,13 @@ async function handleSearchImageCommand(
         document: conv.buffer,
         fileName: conv.fileName,
         mimetype: conv.mimetype,
+        ...(mismatchNote ? { caption: mismatchNote } : {}),
       },
       { quoted: msg }
     );
-    const summary = `Mencari "${cleanQuery}" dan mengonversi ke ${conv.fileName}`;
+    const summary = `Mencari "${resolvedQuery}" dan mengonversi ke ${conv.fileName}`;
     console.log(
-      `[IMG-SEARCH] Sukses | query="${cleanQuery}" | provider=${found.provider} | out=${normalizedFormat} file=${conv.fileName}`
+      `[IMG-SEARCH] Sukses | query="${resolvedQuery}" | provider=${found.provider} | strict=${found.matchedStrictly} | out=${normalizedFormat} file=${conv.fileName}`
     );
     return { sent: true, summary, outputFormat: normalizedFormat };
   } catch (err) {
@@ -1992,6 +2129,7 @@ async function tryHandleUtilityCommand(
     await handleSearchImageCommand(sock, msg, chatJid, {
       query: searchCmd.query,
       visualDetail: searchCmd.query,
+      preferGif: searchCmd.preferGif,
       outputFormat: searchCmd.outputFormat,
       userMessage: text,
       senderName,
@@ -2285,7 +2423,7 @@ async function startWhatsAppBot() {
                 '- Ekstrak arsip (zip, tar, gz, 7z, rar): /extract\n' +
                 '- Kompres ukuran file/media: /compress (ringan/sedang/ekstrem atau 200kb/2mb)\n' +
                 '- Upscale / perjelas foto (2x-4x): /upscale\n' +
-                '- Cari gambar/meme asli di internet: /meme <deskripsi> atau /cari <deskripsi> (bisa lanjut jadi stiker, png, pdf, dll)\n' +
+                '- Cari gambar/meme/GIF di internet: /meme <deskripsi>, /gif <deskripsi>, atau /cari <deskripsi> (bisa lanjut jadi stiker, png, pdf, dll)\n' +
                 '- Reset memori obrolan: /reset',
             },
             { quoted: msg }
@@ -2555,15 +2693,23 @@ async function startWhatsAppBot() {
           }
         } else if (aiResult.type === 'tool_call' && aiResult.toolName === 'search_image') {
           const q = String(aiResult.args?.search_query || '').trim() || promptText;
+          const altQ = String(aiResult.args?.alt_query || '').trim();
+          const reqText = String(aiResult.args?.required_text || '').trim();
           const detail = String(aiResult.args?.visual_detail || '').trim() || promptText;
+          const preferGif = Boolean(aiResult.args?.prefer_gif);
+          const nextResult = Boolean(aiResult.args?.next_result);
           const outFmt = String(aiResult.args?.output_format || 'image').trim();
           const outName = String(aiResult.args?.output_name || '').trim();
           console.log(
-            `[AI-IMG-SEARCH] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | query="${q}" fmt=${outFmt}`
+            `[AI-IMG-SEARCH] ${isGroup ? 'GRUP' : 'DM'} | ${senderName} | query="${q}" gif=${preferGif} next=${nextResult} fmt=${outFmt}`
           );
           const result = await handleSearchImageCommand(sock, msg, chatJid, {
             query: q,
+            altQuery: altQ,
             visualDetail: detail,
+            requiredText: reqText,
+            preferGif,
+            nextResult,
             outputFormat: outFmt,
             outputName: outName,
             waitingReply: aiResult.waitingReply || '',

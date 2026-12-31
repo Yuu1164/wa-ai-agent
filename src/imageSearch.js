@@ -128,18 +128,27 @@ function normalizeOutputFormat(rawFormat = '') {
  */
 async function fetchBufferWithLimit(
   url,
-  { maxBytes = MAX_IMAGE_DOWNLOAD_BYTES, timeoutMs = 10000, accept = 'image/*,*/*;q=0.8', fetchImpl = fetch } = {}
+  {
+    maxBytes = MAX_IMAGE_DOWNLOAD_BYTES,
+    timeoutMs = 10000,
+    accept = 'image/*,*/*;q=0.8',
+    referer = '',
+    fetchImpl = fetch,
+  } = {}
 ) {
   if (!isSafePublicHttpUrl(url)) {
     throw new Error('URL tidak aman atau bukan HTTP/HTTPS publik.');
   }
 
+  const headers = {
+    Accept: accept,
+    'User-Agent': USER_AGENT,
+    ...(referer && isSafePublicHttpUrl(referer) ? { Referer: referer } : {}),
+  };
+
   const response = await fetchImpl(url, {
     method: 'GET',
-    headers: {
-      Accept: accept,
-      'User-Agent': USER_AGENT,
-    },
+    headers,
     redirect: 'follow',
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -215,6 +224,7 @@ function sanitizeCandidateList(rawItems, provider) {
       width: Number(item.width || 0),
       height: Number(item.height || 0),
       source: String(item.source || '').trim(),
+      pageUrl: isSafePublicHttpUrl(item.pageUrl) ? item.pageUrl.trim() : '',
       provider,
     });
   }
@@ -228,7 +238,7 @@ async function querySerperImages(query, apiKey, limit, fetchImpl) {
       'X-API-KEY': apiKey,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ q: query, gl: 'id', num: limit }),
+    body: JSON.stringify({ q: query, gl: 'id', hl: 'id', num: limit }),
     signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) {
@@ -245,6 +255,7 @@ async function querySerperImages(query, apiKey, limit, fetchImpl) {
       width: item.imageWidth || item.width,
       height: item.imageHeight || item.height,
       source: item.domain || item.source,
+      pageUrl: item.link,
     })),
     'serper'
   );
@@ -255,6 +266,7 @@ async function querySerpApiImages(query, apiKey, limit, fetchImpl) {
     engine: 'google_images',
     q: query,
     gl: 'id',
+    hl: 'id',
     num: String(limit),
     api_key: apiKey,
   });
@@ -276,6 +288,7 @@ async function querySerpApiImages(query, apiKey, limit, fetchImpl) {
       width: item.original_width,
       height: item.original_height,
       source: item.source,
+      pageUrl: item.link,
     })),
     'serpapi'
   );
@@ -308,34 +321,143 @@ async function queryBraveImages(query, apiKey, limit, fetchImpl) {
       width: item.properties?.width,
       height: item.properties?.height,
       source: item.source,
+      pageUrl: item.url,
     })),
     'brave'
   );
 }
 
+async function queryGiphyMedia(query, apiKey, limit, fetchImpl) {
+  const params = new URLSearchParams({
+    api_key: apiKey,
+    q: query.slice(0, 50),
+    limit: String(Math.min(20, limit)),
+    rating: 'pg-13',
+  });
+  const res = await fetchImpl(`https://api.giphy.com/v1/gifs/search?${params.toString()}`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(`GIPHY HTTP ${res.status}: ${msg.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const items = Array.isArray(data?.data) ? data.data : [];
+  return sanitizeCandidateList(
+    items.map((item) => ({
+      title: item.title,
+      imageUrl:
+        item.images?.original?.url ||
+        item.images?.downsized_medium?.url ||
+        item.images?.fixed_height?.url,
+      thumbnailUrl:
+        item.images?.fixed_height_still?.url ||
+        item.images?.downsized_still?.url ||
+        item.images?.original_still?.url ||
+        item.images?.fixed_height?.url,
+      width: item.images?.original?.width || item.images?.fixed_height?.width,
+      height: item.images?.original?.height || item.images?.fixed_height?.height,
+      source: 'giphy.com',
+      pageUrl: item.url || 'https://giphy.com/',
+    })),
+    'giphy'
+  );
+}
+
+async function queryKlipyMedia(query, apiKey, limit, fetchImpl) {
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(Math.min(20, limit)),
+    locale: 'id_ID',
+  });
+  const res = await fetchImpl(
+    `https://api.klipy.com/api/v1/${encodeURIComponent(apiKey)}/gifs/search?${params.toString()}`,
+    {
+      method: 'GET',
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(`KLIPY HTTP ${res.status}: ${msg.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const items = Array.isArray(data?.data?.data)
+    ? data.data.data
+    : Array.isArray(data?.results)
+      ? data.results
+      : [];
+  return sanitizeCandidateList(
+    items.map((item) => ({
+      title: item.title,
+      imageUrl:
+        item.file?.hd?.gif?.url ||
+        item.file?.md?.gif?.url ||
+        item.file?.hd?.webp?.url ||
+        item.file?.md?.webp?.url,
+      thumbnailUrl:
+        item.file?.hd?.jpg?.url || item.file?.md?.jpg?.url || item.file?.md?.gif?.url,
+      width: item.file?.hd?.gif?.width || item.file?.md?.gif?.width,
+      height: item.file?.hd?.gif?.height || item.file?.md?.gif?.height,
+      source: 'klipy.com',
+      pageUrl: 'https://klipy.com/',
+    })),
+    'klipy'
+  );
+}
+
 /**
- * Mencari kandidat gambar dari provider yang terkonfigurasi (Serper -> SerpApi -> Brave).
+ * Mencari kandidat gambar dari provider web (Serper/SerpApi/Brave) atau GIF meme (GIPHY/KLIPY).
  */
-async function searchWebImageCandidates(query, { limit = 10, fetchImpl = fetch } = {}) {
+async function searchWebImageCandidates(
+  query,
+  { limit = 10, preferGif = false, fetchImpl = fetch } = {}
+) {
   const cleanQuery = String(query || '').trim();
   if (!cleanQuery) {
     throw new ConversionError('Tuliskan deskripsi gambar atau meme yang ingin dicari.');
   }
 
-  const providers = [];
+  const webProviders = [];
   if (process.env.SERPER_API_KEY) {
-    providers.push({ name: 'serper', fn: () => querySerperImages(cleanQuery, process.env.SERPER_API_KEY, limit, fetchImpl) });
+    webProviders.push({
+      name: 'serper',
+      fn: () => querySerperImages(cleanQuery, process.env.SERPER_API_KEY, limit, fetchImpl),
+    });
   }
   if (process.env.SERPAPI_API_KEY) {
-    providers.push({ name: 'serpapi', fn: () => querySerpApiImages(cleanQuery, process.env.SERPAPI_API_KEY, limit, fetchImpl) });
+    webProviders.push({
+      name: 'serpapi',
+      fn: () => querySerpApiImages(cleanQuery, process.env.SERPAPI_API_KEY, limit, fetchImpl),
+    });
   }
   if (process.env.BRAVE_SEARCH_API_KEY) {
-    providers.push({ name: 'brave', fn: () => queryBraveImages(cleanQuery, process.env.BRAVE_SEARCH_API_KEY, limit, fetchImpl) });
+    webProviders.push({
+      name: 'brave',
+      fn: () => queryBraveImages(cleanQuery, process.env.BRAVE_SEARCH_API_KEY, limit, fetchImpl),
+    });
   }
+
+  const gifProviders = [];
+  if (process.env.GIPHY_API_KEY) {
+    gifProviders.push({
+      name: 'giphy',
+      fn: () => queryGiphyMedia(cleanQuery, process.env.GIPHY_API_KEY, limit, fetchImpl),
+    });
+  }
+  if (process.env.KLIPY_API_KEY) {
+    gifProviders.push({
+      name: 'klipy',
+      fn: () => queryKlipyMedia(cleanQuery, process.env.KLIPY_API_KEY, limit, fetchImpl),
+    });
+  }
+
+  const providers = preferGif ? [...gifProviders, ...webProviders] : [...webProviders, ...gifProviders];
 
   if (providers.length === 0) {
     throw new ConversionError(
-      'Fitur pencarian gambar belum aktif karena SERPER_API_KEY (atau SERPAPI_API_KEY / BRAVE_SEARCH_API_KEY) belum dipasang di Environment Variables.'
+      'Fitur pencarian gambar belum aktif karena SERPER_API_KEY (atau SERPAPI_API_KEY / BRAVE_SEARCH_API_KEY / GIPHY_API_KEY / KLIPY_API_KEY) belum dipasang di Environment Variables.'
     );
   }
 
@@ -364,19 +486,19 @@ async function searchWebImageCandidates(query, { limit = 10, fetchImpl = fetch }
 }
 
 /**
- * Mengurutkan hingga 5 kandidat gambar teratas menggunakan Gemini Vision agar paling sesuai detail pengguna.
+ * Memeriksa dan mengurutkan hingga 8 kandidat gambar dengan Gemini Vision (termasuk pembacaan teks/caption meme secara ketat).
  */
 async function rankCandidatesWithVision(
   candidates,
-  { query, visualDetail = '', fetchImpl = fetch } = {}
+  { query, visualDetail = '', requiredText = '', fetchImpl = fetch } = {}
 ) {
   const defaultOrder = candidates.map((_, idx) => idx);
   const geminiKey = process.env.GEMINI_API_KEY;
-  if (!geminiKey || candidates.length < 2) {
-    return defaultOrder;
+  if (!geminiKey || candidates.length === 0 || (candidates.length === 1 && !requiredText)) {
+    return { matchedIndices: defaultOrder, fallbackIndices: [], hasStrictMatch: false };
   }
 
-  const maxInspect = Math.min(5, candidates.length);
+  const maxInspect = Math.min(8, candidates.length);
   const inspected = await Promise.all(
     candidates.slice(0, maxInspect).map(async (cand, idx) => {
       const thumbTarget = cand.thumbnailUrl || cand.imageUrl;
@@ -385,15 +507,16 @@ async function rankCandidatesWithVision(
         const { buffer } = await fetchBufferWithLimit(thumbTarget, {
           maxBytes: MAX_THUMBNAIL_BYTES,
           timeoutMs: 4000,
+          referer: cand.pageUrl || '',
           fetchImpl,
         });
-        const meta = await sharp(buffer).metadata();
+        const meta = await sharp(buffer, { page: 0 }).metadata();
         if (!meta.width || !meta.height || meta.width < 24 || meta.height < 24) {
           return null;
         }
-        const jpegBuf = await sharp(buffer)
-          .resize(384, 384, { fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: 75 })
+        const jpegBuf = await sharp(buffer, { page: 0 })
+          .resize(512, 512, { fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 82 })
           .toBuffer();
         return {
           idx,
@@ -407,17 +530,23 @@ async function rankCandidatesWithVision(
   );
 
   const validThumbs = inspected.filter(Boolean);
-  if (validThumbs.length < 2) {
-    return defaultOrder;
+  if (validThumbs.length === 0) {
+    return { matchedIndices: defaultOrder, fallbackIndices: [], hasStrictMatch: false };
   }
 
   const detailDesc = String(visualDetail || query || '').trim();
+  const cleanRequired = String(requiredText || '').trim();
   const titleLines = validThumbs.map((t) => `${t.idx + 1}. ${t.title || '(tanpa judul)'}`).join('\n');
+  const captionInstruction = cleanRequired
+    ? `SYARAT WAJIB CAPTION: pengguna meminta gambar/meme yang DI DALAM GAMBARNYA TERTULIS teks "${cleanRequired}" (atau kata-kata yang sangat mirip). Baca teks yang tertulis di setiap gambar dengan cermat. PILIH HANYA nomor gambar yang benar-benar memuat teks tersebut dan cocok dengan subjeknya; TOLAK gambar polos tanpa tulisan atau meme dengan caption berbeda.\n`
+    : '';
   const promptText =
     `Permintaan gambar pengguna: "${detailDesc}" (query: "${query}").\n` +
+    captionInstruction +
     `Berikut ${validThumbs.length} kandidat gambar bernomor beserta judulnya:\n${titleLines}\n\n` +
-    'Urutkan nomor gambar yang paling cocok secara visual dengan detail permintaan pengguna dari paling sesuai hingga kurang sesuai (hindari gambar rusak, banner teks kosong, atau subjek melenceng). ' +
-    'Balas HANYA angka terpisah koma tanpa teks lain (contoh: 2,1,4,3).';
+    'Pilih dan urutkan nomor gambar yang paling cocok secara visual dengan permintaan pengguna dari paling sesuai hingga cukup sesuai (abaikan gambar rusak, watermark/banner kosong, atau subjek melenceng). ' +
+    'Jika TIDAK ADA SATU PUN gambar yang benar-benar cocok dengan detail atau caption yang diminta, balas HANYA kata: NONE\n' +
+    'Jika ada yang cocok, balas HANYA angka terpisah koma tanpa teks lain (contoh: 3,1).';
 
   const parts = [{ text: promptText }];
   for (const thumb of validThumbs) {
@@ -446,35 +575,39 @@ async function rankCandidatesWithVision(
           maxOutputTokens: 48,
         },
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(9000),
     });
 
     if (!response.ok) {
-      return defaultOrder;
+      return { matchedIndices: defaultOrder, fallbackIndices: [], hasStrictMatch: false };
     }
 
     const data = await response.json().catch(() => ({}));
-    const rawReply = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join(' ');
+    const rawReply = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join(' ').trim();
+    if (/\bNONE\b/i.test(rawReply)) {
+      return { matchedIndices: [], fallbackIndices: defaultOrder, hasStrictMatch: false };
+    }
+
     const validSet = new Set(validThumbs.map((t) => t.idx));
-    const ordered = [];
+    const matchedIndices = [];
     const seen = new Set();
 
     for (const numStr of rawReply.match(/\d+/g) || []) {
       const zeroIdx = Number(numStr) - 1;
       if (validSet.has(zeroIdx) && !seen.has(zeroIdx)) {
         seen.add(zeroIdx);
-        ordered.push(zeroIdx);
+        matchedIndices.push(zeroIdx);
       }
     }
 
-    for (const idx of defaultOrder) {
-      if (!seen.has(idx)) {
-        ordered.push(idx);
-      }
+    if (matchedIndices.length === 0) {
+      return { matchedIndices: [], fallbackIndices: defaultOrder, hasStrictMatch: false };
     }
-    return ordered;
+
+    const fallbackIndices = defaultOrder.filter((idx) => !seen.has(idx));
+    return { matchedIndices, fallbackIndices, hasStrictMatch: true };
   } catch {
-    return defaultOrder;
+    return { matchedIndices: defaultOrder, fallbackIndices: [], hasStrictMatch: false };
   }
 }
 
@@ -516,41 +649,99 @@ async function inspectAndNormalizeRaster(buffer) {
 }
 
 /**
- * Mengunduh gambar asli terbaik sesuai urutan ranking, dengan fallback otomatis ke thumbnail bila situs asal memblokir.
+ * Mengunduh gambar dengan prioritas kandidat terpilih (full-res lalu thumbnail-nya agar tidak melenceng ke kandidat acak).
  */
-async function downloadValidatedImage(candidates, orderedIndices, { fetchImpl = fetch } = {}) {
-  const indices =
-    Array.isArray(orderedIndices) && orderedIndices.length > 0
-      ? orderedIndices
-      : candidates.map((_, idx) => idx);
+async function downloadValidatedImage(
+  candidates,
+  rankingOrIndices,
+  { excludeUrls = [], fetchImpl = fetch } = {}
+) {
+  let matchedIndices;
+  let fallbackIndices;
+  let hasStrictMatch;
 
-  for (const passField of ['imageUrl', 'thumbnailUrl']) {
-    for (const idx of indices) {
-      const cand = candidates[idx];
-      if (!cand) continue;
-      const targetUrl = cand[passField];
-      if (!targetUrl) continue;
+  if (Array.isArray(rankingOrIndices)) {
+    matchedIndices =
+      rankingOrIndices.length > 0 ? rankingOrIndices : candidates.map((_, idx) => idx);
+    fallbackIndices = [];
+    hasStrictMatch = false;
+  } else if (rankingOrIndices && typeof rankingOrIndices === 'object') {
+    matchedIndices = Array.isArray(rankingOrIndices.matchedIndices)
+      ? rankingOrIndices.matchedIndices
+      : [];
+    fallbackIndices = Array.isArray(rankingOrIndices.fallbackIndices)
+      ? rankingOrIndices.fallbackIndices
+      : [];
+    hasStrictMatch = Boolean(rankingOrIndices.hasStrictMatch);
+  } else {
+    matchedIndices = candidates.map((_, idx) => idx);
+    fallbackIndices = [];
+    hasStrictMatch = false;
+  }
 
-      try {
-        const maxBytes = passField === 'imageUrl' ? MAX_IMAGE_DOWNLOAD_BYTES : MAX_THUMBNAIL_BYTES;
-        const timeoutMs = passField === 'imageUrl' ? 10000 : 5000;
-        const { buffer } = await fetchBufferWithLimit(targetUrl, {
-          maxBytes,
-          timeoutMs,
-          fetchImpl,
-        });
-        const inspected = await inspectAndNormalizeRaster(buffer);
-        return {
-          ...inspected,
-          title: cand.title,
-          source: cand.source,
-          provider: cand.provider,
-          url: targetUrl,
-        };
-      } catch {
-        // Coba kandidat atau fallback URL berikutnya
+  const excludeSet = new Set(
+    (Array.isArray(excludeUrls) ? excludeUrls : [...(excludeUrls || [])]).filter(Boolean)
+  );
+
+  const tryDownloadPool = async (indices, fromMatchedPool) => {
+    for (const passField of ['imageUrl', 'thumbnailUrl']) {
+      for (const idx of indices) {
+        const cand = candidates[idx];
+        if (!cand) continue;
+        const targetUrl = cand[passField];
+        if (!targetUrl) continue;
+        if (
+          excludeSet.has(targetUrl) ||
+          (cand.imageUrl && excludeSet.has(cand.imageUrl)) ||
+          (cand.thumbnailUrl && excludeSet.has(cand.thumbnailUrl))
+        ) {
+          continue;
+        }
+
+        try {
+          const maxBytes = passField === 'imageUrl' ? MAX_IMAGE_DOWNLOAD_BYTES : MAX_THUMBNAIL_BYTES;
+          const timeoutMs = passField === 'imageUrl' ? 10000 : 5000;
+          let referer = cand.pageUrl || '';
+          if (!referer) {
+            try {
+              referer = `${new URL(targetUrl).origin}/`;
+            } catch {
+              referer = '';
+            }
+          }
+          const { buffer } = await fetchBufferWithLimit(targetUrl, {
+            maxBytes,
+            timeoutMs,
+            referer,
+            fetchImpl,
+          });
+          const inspected = await inspectAndNormalizeRaster(buffer);
+          return {
+            ...inspected,
+            title: cand.title,
+            source: cand.source,
+            provider: cand.provider,
+            url: targetUrl,
+            primaryUrl: cand.imageUrl || targetUrl,
+            thumbnailUrl: cand.thumbnailUrl || '',
+            matchedStrictly: Boolean(fromMatchedPool && hasStrictMatch),
+          };
+        } catch {
+          // Lanjut ke kandidat/thumbnail berikutnya dalam pool ini
+        }
       }
     }
+    return null;
+  };
+
+  const matchedResult = await tryDownloadPool(matchedIndices, true);
+  if (matchedResult) {
+    return matchedResult;
+  }
+
+  const fallbackResult = await tryDownloadPool(fallbackIndices, false);
+  if (fallbackResult) {
+    return fallbackResult;
   }
 
   throw new ConversionError(
@@ -559,16 +750,122 @@ async function downloadValidatedImage(candidates, orderedIndices, { fetchImpl = 
 }
 
 /**
- * Menjalankan pencarian gambar internet -> seleksi visual Gemini Vision -> unduhan & validasi file gambar.
+ * Menyusun query cadangan otomatis (misal mengapit caption wajib dengan tanda kutip ganda).
  */
-async function searchAndDownloadWebImage({ query, visualDetail = '', fetchImpl = fetch } = {}) {
-  const candidates = await searchWebImageCandidates(query, { limit: 10, fetchImpl });
-  const orderedIndices = await rankCandidatesWithVision(candidates, {
-    query,
-    visualDetail,
+function buildAutoAltQuery(primaryQuery, altQuery = '', requiredText = '') {
+  const cleanPrimary = String(primaryQuery || '').trim();
+  const cleanAlt = String(altQuery || '').trim();
+  if (cleanAlt && cleanAlt.toLowerCase() !== cleanPrimary.toLowerCase()) {
+    return cleanAlt;
+  }
+  const cleanReq = String(requiredText || '').trim();
+  if (cleanReq && !cleanPrimary.includes(`"${cleanReq}"`)) {
+    const escapedReq = cleanReq.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const stripped = cleanPrimary.replace(new RegExp(escapedReq, 'ig'), '').trim();
+    return stripped ? `${stripped} "${cleanReq}"` : `meme "${cleanReq}"`;
+  }
+  return '';
+}
+
+/**
+ * Menjalankan pencarian gambar/GIF internet -> Vision OCR -> retry alt_query otomatis bila perlu -> unduhan valid.
+ */
+async function searchAndDownloadWebImage({
+  query,
+  altQuery = '',
+  visualDetail = '',
+  requiredText = '',
+  preferGif = false,
+  excludeUrls = [],
+  fetchImpl = fetch,
+} = {}) {
+  const cleanPrimary = String(query || '').trim();
+  const excludeSet = new Set(
+    (Array.isArray(excludeUrls) ? excludeUrls : [...(excludeUrls || [])]).filter(Boolean)
+  );
+  const filterExcluded = (list) =>
+    list.filter((c) => {
+      if (c.imageUrl && excludeSet.has(c.imageUrl)) return false;
+      if (!c.imageUrl && c.thumbnailUrl && excludeSet.has(c.thumbnailUrl)) return false;
+      return true;
+    });
+
+  const primaryRaw = await searchWebImageCandidates(cleanPrimary, {
+    limit: 10,
+    preferGif,
     fetchImpl,
   });
-  return downloadValidatedImage(candidates, orderedIndices, { fetchImpl });
+  const primaryCandidates = filterExcluded(primaryRaw);
+  const primaryRanking = await rankCandidatesWithVision(primaryCandidates, {
+    query: cleanPrimary,
+    visualDetail,
+    requiredText,
+    fetchImpl,
+  });
+
+  let activeCandidates = primaryCandidates;
+  let activeRanking = primaryRanking;
+
+  const secondQuery = buildAutoAltQuery(cleanPrimary, altQuery, requiredText);
+  if ((!primaryRanking.hasStrictMatch || primaryCandidates.length === 0) && secondQuery) {
+    try {
+      const altRaw = await searchWebImageCandidates(secondQuery, {
+        limit: 10,
+        preferGif,
+        fetchImpl,
+      });
+      const altCandidates = filterExcluded(altRaw);
+      if (altCandidates.length > 0) {
+        const altRanking = await rankCandidatesWithVision(altCandidates, {
+          query: secondQuery,
+          visualDetail,
+          requiredText,
+          fetchImpl,
+        });
+        if (altRanking.hasStrictMatch || primaryCandidates.length === 0) {
+          const seenAltUrls = new Set(altCandidates.map((c) => c.imageUrl || c.thumbnailUrl));
+          const extraPrimary = primaryCandidates.filter(
+            (c) => !seenAltUrls.has(c.imageUrl || c.thumbnailUrl)
+          );
+          const offsetFallback = altRanking.fallbackIndices.concat(
+            extraPrimary.map((_, i) => altCandidates.length + i)
+          );
+          activeCandidates = [...altCandidates, ...extraPrimary];
+          activeRanking = {
+            matchedIndices: altRanking.matchedIndices,
+            fallbackIndices: offsetFallback,
+            hasStrictMatch: altRanking.hasStrictMatch,
+          };
+        }
+      }
+    } catch {
+      // Pertahankan kandidat dari query utama bila alt_query gagal
+    }
+  }
+
+  if (activeCandidates.length === 0) {
+    throw new ConversionError(
+      'Semua kandidat gambar yang tersedia sudah pernah dikirim. Coba deskripsi atau kata kunci baru ya.'
+    );
+  }
+
+  const orderedAllIndices = [
+    ...activeRanking.matchedIndices,
+    ...activeRanking.fallbackIndices,
+  ];
+  const orderedCandidates = orderedAllIndices
+    .map((idx) => activeCandidates[idx])
+    .filter(Boolean);
+
+  const downloaded = await downloadValidatedImage(activeCandidates, activeRanking, {
+    excludeUrls,
+    fetchImpl,
+  });
+
+  return {
+    ...downloaded,
+    candidates: orderedCandidates,
+  };
 }
 
 export {
