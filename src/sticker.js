@@ -122,9 +122,9 @@ async function encodeAnimatedWebp(
 }
 
 /**
- * Menjalankan binary ffmpeg-static dengan optimasi ramah CPU container kecil.
+ * Menjalankan binary ffmpeg-static dengan optimasi ramah CPU container kecil dan mengembalikan log stderr.
  */
-function runFfmpeg(args) {
+function runFfmpegWithStderr(args) {
   return new Promise((resolve, reject) => {
     if (!ffmpegPath) {
       return reject(new Error('Binary ffmpeg-static tidak ditemukan.'));
@@ -141,10 +141,26 @@ function runFfmpeg(args) {
             `${error.message} (code=${error.code}, signal=${error.signal}, killed=${error.killed})`;
           return reject(new Error(`FFmpeg error: ${detail}`));
         }
-        resolve();
+        resolve(stderr || '');
       }
     );
   });
+}
+
+async function runFfmpeg(args) {
+  await runFfmpegWithStderr(args);
+}
+
+/**
+ * Mengambil nilai max_volume dan mean_volume (dB) dari output filter volumedetect FFmpeg.
+ */
+function parseVolumeStats(stderr = '') {
+  const maxMatch = String(stderr).match(/max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/i);
+  const meanMatch = String(stderr).match(/mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/i);
+  return {
+    maxDb: maxMatch ? Number(maxMatch[1]) : null,
+    meanDb: meanMatch ? Number(meanMatch[1]) : null,
+  };
 }
 
 /**
@@ -185,94 +201,141 @@ function isNoAudioStreamError(message = '') {
 }
 
 /**
- * Mengekstrak audio dari video menjadi format Ogg Opus (atau fallback M4A AAC) dengan waktu mulai & durasi sinkron.
- * Mengembalikan Buffer audio atau null jika video bisu / audio melebihi batas ukuran.
+ * Mengekstrak audio dari video menjadi format stereo Ogg Opus (atau fallback M4A AAC) dengan waktu mulai & durasi sinkron.
+ * Mempertahankan kanal stereo untuk mencegah pembatalan fase (phase cancellation) dan memeriksa volume suara.
  */
 async function extractStickerSound(inputPath, outputBasePath, durationSec, startSec = 0) {
-  const oggPath = `${outputBasePath}.ogg`;
-  const m4aPath = `${outputBasePath}.m4a`;
   // Guard at 29.95s so Opus 20ms packet rounding never exceeds Baileys' strict 30s check while still reporting 30s
   const safeAudioDur = Math.min(durationSec, 29.95);
-  const seekArgs = startSec > 0 ? ['-ss', String(startSec)] : [];
+  const postSeekArgs = startSec > 0 ? ['-ss', String(startSec)] : [];
 
-  const buildArgs = (useOgg, bitrate) =>
+  const buildArgs = (useOgg, bitrate, streamIdx, outPath) =>
     useOgg
       ? [
           '-nostdin',
           '-y',
-          '-loglevel', 'error',
+          '-loglevel', 'info',
           '-threads', '1',
-          ...seekArgs,
           '-i', inputPath,
+          ...postSeekArgs,
           '-t', String(safeAudioDur),
           '-vn',
-          '-map', '0:a:0',
+          '-map', `0:a:${streamIdx}`,
+          '-map_metadata', '-1',
+          '-map_chapters', '-1',
+          '-avoid_negative_ts', 'make_zero',
+          '-af', 'aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,volumedetect',
           '-c:a', 'libopus',
+          '-application', 'audio',
+          '-vbr', 'on',
+          '-frame_duration', '20',
           '-b:a', bitrate,
-          '-ac', '1',
+          '-ac', '2',
           '-ar', '48000',
           '-f', 'ogg',
-          oggPath,
+          outPath,
         ]
       : [
           '-nostdin',
           '-y',
-          '-loglevel', 'error',
+          '-loglevel', 'info',
           '-threads', '1',
-          ...seekArgs,
           '-i', inputPath,
+          ...postSeekArgs,
           '-t', String(safeAudioDur),
           '-vn',
-          '-map', '0:a:0',
+          '-map', `0:a:${streamIdx}`,
+          '-map_metadata', '-1',
+          '-map_chapters', '-1',
+          '-avoid_negative_ts', 'make_zero',
+          '-af', 'aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,volumedetect',
           '-c:a', 'aac',
           '-b:a', bitrate,
-          '-ac', '1',
+          '-ac', '2',
           '-ar', '44100',
           '-movflags', '+faststart',
-          m4aPath,
+          outPath,
         ];
 
-  try {
-    let useOgg = true;
-    let activePath = oggPath;
+  const encodeStream = async (streamIdx, baseOutPath) => {
+    const oggFile = `${baseOutPath}.ogg`;
+    const m4aFile = `${baseOutPath}.m4a`;
 
     try {
-      await runFfmpeg(buildArgs(true, '48k'));
-    } catch (err) {
-      if (isNoAudioStreamError(err.message)) {
+      let useOgg = true;
+      let activePath = oggFile;
+      let stderrText = '';
+
+      try {
+        stderrText = await runFfmpegWithStderr(buildArgs(true, '64k', streamIdx, oggFile));
+      } catch (err) {
+        if (isNoAudioStreamError(err.message)) {
+          return null;
+        }
+
+        // Fallback ke M4A/AAC jika codec libopus tidak tersedia pada platform tertentu
+        useOgg = false;
+        activePath = m4aFile;
+        try {
+          stderrText = await runFfmpegWithStderr(buildArgs(false, '64k', streamIdx, m4aFile));
+        } catch (fallbackErr) {
+          if (isNoAudioStreamError(fallbackErr.message)) {
+            return null;
+          }
+          throw fallbackErr;
+        }
+      }
+
+      let soundBuffer = await fs.readFile(activePath);
+
+      // Jika ukuran audio melebihi batas aman, kompres ulang ke bitrate 32k
+      if (soundBuffer.length > MAX_STICKER_SOUND_BYTES) {
+        const targetFile = useOgg ? oggFile : m4aFile;
+        stderrText = await runFfmpegWithStderr(buildArgs(useOgg, '32k', streamIdx, targetFile));
+        soundBuffer = await fs.readFile(targetFile);
+      }
+
+      if (soundBuffer.length === 0 || soundBuffer.length > MAX_STICKER_SOUND_BYTES) {
         return null;
       }
 
-      // Fallback ke M4A/AAC jika codec libopus tidak tersedia pada platform tertentu
-      useOgg = false;
-      activePath = m4aPath;
-      try {
-        await runFfmpeg(buildArgs(false, '64k'));
-      } catch (fallbackErr) {
-        if (isNoAudioStreamError(fallbackErr.message)) {
-          return null;
-        }
-        throw fallbackErr;
-      }
+      const stats = parseVolumeStats(stderrText);
+      return {
+        buffer: soundBuffer,
+        format: useOgg ? 'ogg' : 'm4a',
+        peakDb: stats.maxDb,
+        meanDb: stats.meanDb,
+      };
+    } finally {
+      await fs.unlink(oggFile).catch(() => {});
+      await fs.unlink(m4aFile).catch(() => {});
     }
+  };
 
-    let soundBuffer = await fs.readFile(activePath);
-
-    // Jika ukuran audio melebihi batas aman, kompres ulang ke bitrate 24k
-    if (soundBuffer.length > MAX_STICKER_SOUND_BYTES) {
-      await runFfmpeg(buildArgs(useOgg, '24k'));
-      soundBuffer = await fs.readFile(activePath);
-    }
-
-    if (soundBuffer.length === 0 || soundBuffer.length > MAX_STICKER_SOUND_BYTES) {
-      return null;
-    }
-
-    return soundBuffer;
-  } finally {
-    await fs.unlink(oggPath).catch(() => {});
-    await fs.unlink(m4aPath).catch(() => {});
+  let primary = await encodeStream(0, outputBasePath);
+  if (!primary) {
+    return null;
   }
+
+  // Jika track audio pertama sunyi (misal <-60 dB), coba cek track audio kedua jika ada
+  if (primary.peakDb !== null && primary.peakDb <= -60) {
+    console.warn(
+      `[STICKER-AUDIO] Track audio utama sunyi (peak=${primary.peakDb}dB, mean=${primary.meanDb}dB), memeriksa track kedua...`
+    );
+    try {
+      const alt = await encodeStream(1, `${outputBasePath}_s1`);
+      if (alt && (alt.peakDb === null || alt.peakDb > -60)) {
+        console.log(
+          `[STICKER-AUDIO] Memakai track audio kedua (peak=${alt.peakDb}dB, format=${alt.format})`
+        );
+        primary = alt;
+      }
+    } catch {
+      // Abaikan kegagalan probe track kedua bila track utama sudah berhasil dibuat
+    }
+  }
+
+  return primary;
 }
 
 /**
@@ -285,7 +348,7 @@ async function extractStickerSound(inputPath, outputBasePath, durationSec, start
  * @param {number} options.startSeconds - Waktu mulai potongan video dalam detik (default 0)
  * @param {number|null} options.durationSeconds - Lama potongan dalam detik (1-30, default penuh sesuai video maks 30 detik; visual & audio selalu sinkron)
  * @param {number} options.videoDurationSeconds - Durasi total video asli dalam detik (opsional, agar video pendek memakai preset resolusi lebih jernih)
- * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, isAnimated: boolean, startSeconds: number, durationSeconds: number, audioDurationSeconds: number, width: number, fps: number, quality: number }>}
+ * @returns {Promise<{ stickerBuffer: Buffer, soundBuffer: Buffer | null, soundFormat: string | null, soundPeakDb: number | null, isAnimated: boolean, startSeconds: number, durationSeconds: number, audioDurationSeconds: number, width: number, fps: number, quality: number }>}
  */
 async function createWhatsAppSticker(
   mediaBuffer,
@@ -456,19 +519,26 @@ async function createWhatsAppSticker(
 
       const stickerBuffer = await attachStickerExif(webpBuffer);
       let soundBuffer = null;
+      let soundFormat = null;
+      let soundPeakDb = null;
 
       if (withSound && inputExt !== 'gif') {
-        soundBuffer = await extractStickerSound(
+        const soundResult = await extractStickerSound(
           inputPath,
           audioBasePath,
           finalDurationSec,
           safeStartSec
         );
+        soundBuffer = soundResult?.buffer || null;
+        soundFormat = soundResult?.format || null;
+        soundPeakDb = soundResult?.peakDb ?? null;
       }
 
       return {
         stickerBuffer,
         soundBuffer,
+        soundFormat,
+        soundPeakDb,
         isAnimated: true,
         startSeconds: safeStartSec,
         durationSeconds: finalDurationSec,
@@ -501,6 +571,8 @@ async function createWhatsAppSticker(
       return {
         stickerBuffer,
         soundBuffer: null,
+        soundFormat: null,
+        soundPeakDb: null,
         isAnimated: false,
         startSeconds: 0,
         durationSeconds: 0,

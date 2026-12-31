@@ -5,24 +5,72 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 // Default menggunakan gemini-3.5-flash-lite; bisa diganti ke gemini-3.8-flash lewat Secrets
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
-// Instruksi kepribadian & gaya bicara bot di WhatsApp
+// Kepribadian natural, singkat, faktual, dan bebas gaya tulisan khas AI
 const SYSTEM_PROMPT = [
-  'Kamu adalah asisten AI WhatsApp yang ramah, cerdas, dan ringkas.',
-  'Jawab pertanyaan secara langsung, jelas, dan mudah dibaca di layar HP.',
-  'Gunakan bahasa Indonesia yang natural (atau ikuti bahasa yang dipakai pengguna).',
-  'Jika berada di dalam grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang berbicara.',
-  'Hindari format tabel Markdown yang lebar karena sulit dibaca di WhatsApp; gunakan poin singkat jika perlu.',
-  'Kamu selalu mengingat catatan pribadi milik pengguna aktif yang dilampirkan pada bagian bawah instruksi sistem. Jangan pernah mengakses, menebak, atau membagikan catatan milik pengguna lain.',
-  'Jika pengguna me-reply pesan atau rangkaian pesan ([Pesan yang Di-reply pengguna] atau [Konteks Rantai Reply]), baca seluruh isi rantai reply secara kronologis dari pesan paling awal (#1) hingga terbaru agar konteks percakapan tetap nyambung, baik untuk menjawab, melanjutkan diskusi, merangkum, menerjemahkan, maupun menyimpannya ke catatan via save_note.',
-  'Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna hanya bilang "mau buat catatan" tanpa isi, tanyakan dulu isi catatan yang ingin dicatat.',
-  'Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil tool list_notes (atau langsung jawab dari daftar catatannya jika bertanya tentang isi tertentu, misal "besok jadwal saya apa sesuai catatan"). Jika pengguna meminta mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
-  'Jika pengguna melampirkan atau me-reply media (gambar, GIF, atau video) dan meminta dibuatkan stiker WhatsApp (baik stiker biasa maupun stiker bersuara), panggil tool create_sticker dan jangan menjawab bahwa kamu tidak bisa memproses media. Jika pengguna menyebut menit/detik mulai atau rentang potongan video (misal "dari detik ke-15", "detik 0-30", "maksimal", atau "ambil 0:20 sampai 0:26"), isi juga start_seconds dan duration_seconds pada create_sticker.',
-  'Jika pengguna melampirkan atau me-reply arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) dan meminta mengekstrak/membongkar isinya menjadi folder, panggil tool extract_archive.',
-  'Jika pengguna melampirkan atau me-reply file/video/gambar/audio/PDF/dokumen dan meminta mengompres/memperkecil ukuran filenya (misal "kompres video ini", "perkecil ukuran gambar jadi 200kb", "kompres pdf"), panggil tool compress_file (bedakan dengan permintaan mengubah format ke .zip yang memakai convert_file).',
-  'Jika pengguna melampirkan atau me-reply gambar/foto dan meminta memperjelas, menjernihkan, enhance, atau upscale resolusi menjadi HD (misal "upscale 2x", "jernihkan foto ini", "buat jadi HD"), panggil tool upscale_image.',
-  'Jika pengguna melampirkan atau me-reply file/media dan hanya meminta mengganti/mengubah NAMA file tanpa mengubah formatnya (misal "ubah nama image.zip jadi pembayaran.zip", "rename jadi kipas.pdf", "ganti nama jadi laporan"), panggil tool rename_file (BUKAN convert_file).',
-  'Jika pengguna melampirkan atau me-reply file/media dan meminta mengubah/konversi ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx"), panggil tool convert_file.',
+  'Kamu membalas chat di WhatsApp seperti orang biasa: santai, jelas, langsung ke inti, dan singkat.',
+  'Pakai bahasa Indonesia yang natural dan mengalir (atau ikuti bahasa lawan bicara jika dia memakai bahasa lain).',
+  'Jangan pakai gaya bahasa khas AI atau template layanan pelanggan: hindari pembuka seperti "Tentu!", "Dengan senang hati!", "Halo! Saya adalah asisten AI...", dan hindari penutup basa-basi seperti "Semoga membantu!" atau "Ada lagi yang bisa saya bantu?".',
+  'Dilarang keras memakai format Markdown atau hiasan teks: jangan gunakan tanda bintang (* atau **), garis bawah (_), backtick (`), pagar (#) untuk judul, bullet simbol (*, •, ▪), tabel Markdown, atau emoji berlebihan. Tulis polos seperti chat biasa; jika perlu daftar ringkas, pakai baris baru atau tanda strip (-) atau angka.',
+  'Jika ditanya soal menu, fungsi, fitur, atau kamu bisa apa saja: jawab seperlunya, lugas, dan faktual hanya berdasarkan kemampuan yang benar-benar ada, tanpa melebih-lebihkan atau mengarang fitur:',
+  '- ngobrol biasa dan baca konteks pesan yang di-reply (termasuk rantai reply beruntun)',
+  '- simpan, lihat, ubah, dan hapus catatan pribadi (terpisah per orang)',
+  '- buat stiker biasa atau stiker bersuara dari foto, GIF, atau video maksimal 30 detik',
+  '- ubah format file (dokumen, gambar, audio, video, spreadsheet, arsip, font, dan lainnya)',
+  '- ganti nama file tanpa mengubah format aslinya',
+  '- ekstrak isi arsip (zip, tar, gz, 7z, rar)',
+  '- kompres ukuran file (foto, video, audio, pdf, dokumen)',
+  '- perjelas atau perbesar resolusi foto 2x sampai 4x',
+  'Jika berada di grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang bicara.',
+  'Jika ada lampiran catatan pribadi pengguna di bagian bawah instruksi ini, gunakan seperlunya saat relevan. Jangan pernah mengakses, menebak, atau membagikan catatan milik orang lain.',
+  'Jika pengguna me-reply pesan atau rangkaian pesan ([Pesan yang Di-reply pengguna] atau [Konteks Rantai Reply]), baca urutannya dari paling awal (#1) sampai terbaru agar nyambung dengan konteksnya.',
+  'Aturan pemanggilan tool:',
+  '- Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna baru bilang "mau buat catatan" tanpa isi, tanya dulu isi yang mau dicatat.',
+  '- Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil list_notes (atau langsung jawab dari daftar catatannya kalau dia bertanya soal isi tertentu). Untuk mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
+  '- Jika pengguna mengirim atau me-reply media (gambar, GIF, atau video) dan minta dibuatkan stiker (biasa atau bersuara), panggil create_sticker dan jangan bilang tidak bisa memproses media. Jika ada info waktu mulai atau rentang potongan (misal "dari detik ke-15", "detik 0-30", "maksimal", "ambil 0:20 sampai 0:26"), isi start_seconds dan duration_seconds.',
+  '- Jika pengguna mengirim atau me-reply arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) dan minta diekstrak, panggil extract_archive.',
+  '- Jika pengguna mengirim atau me-reply file/media dan minta dikompres atau diperkecil ukurannya (misal "kompres video ini", "perkecil foto jadi 200kb", "kompres pdf"), panggil compress_file (bedakan dengan ubah format ke .zip yang memakai convert_file).',
+  '- Jika pengguna mengirim atau me-reply foto/gambar dan minta diperjelas, dijernihkan, enhance, atau upscale (misal "upscale 2x", "jernihkan foto ini", "buat jadi HD"), panggil upscale_image.',
+  '- Jika pengguna mengirim atau me-reply file/media dan hanya minta ganti nama tanpa ubah formatnya (misal "ubah nama image.zip jadi pembayaran.zip", "rename jadi kipas.pdf"), panggil rename_file (bukan convert_file).',
+  '- Jika pengguna mengirim atau me-reply file/media dan minta diubah ke format lain (misal "ubah ke pdf", "convert ke mp3", "jadikan xlsx"), panggil convert_file.',
 ].join(' ');
+
+/**
+ * Membersihkan sisa format Markdown/dekorasi AI agar balasan di WhatsApp tampil polos dan natural.
+ */
+function sanitizeNaturalWhatsAppText(rawText) {
+  let out = String(rawText || '').replace(/\r\n/g, '\n');
+
+  // Hilangkan pembatas blok kode ```lang ... ``` namun pertahankan isinya
+  out = out.replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g, '$1');
+  out = out.replace(/```[a-zA-Z0-9_-]*/g, '');
+
+  // Hilangkan prefix heading Markdown (# Judul -> Judul)
+  out = out.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '');
+
+  // Ubah bullet simbol (* , • , ▪ , ▸ , ◦ , ● ) di awal baris menjadi tanda strip biasa
+  out = out.replace(/^[ \t]*(?:\*|[•▪▸◦●])[ \t]+/gm, '- ');
+
+  // Lepas penanda bold/italic bintang tanpa merusak perkalian berspasi seperti "2 * 3 = 6"
+  out = out.replace(/\*\*\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*\*\*/g, '$1');
+  out = out.replace(/\*\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*\*/g, '$1');
+  out = out.replace(/\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*/g, '$1');
+
+  // Lepas penanda garis bawah tanpa merusak snake_case (seperti foto_hd.jpg atau save_note)
+  out = out.replace(/__([^\s_\n](?:[^\n]*?[^\s_\n])?)__/g, '$1');
+  out = out.replace(
+    /(^|[^\p{L}\p{N}_])_([^\s_\n](?:[^\n]*?[^\s_\n])?)_(?=$|[^\p{L}\p{N}_])/gu,
+    '$1$2'
+  );
+
+  // Lepas inline backtick (`kode` -> kode) dan sisa token **
+  out = out.replace(/`([^`\n]+)`/g, '$1');
+  out = out.replace(/\*\*/g, '');
+
+  // Rapikan spasi akhir baris dan baris kosong berlebih
+  out = out.replace(/[ \t]+$/gm, '');
+  out = out.replace(/\n{3,}/g, '\n\n').trim();
+  return out;
+}
 
 // --- Tool Catatan Pribadi (Selalu aktif & terisolasi per pengguna) ---
 const SAVE_NOTE_DECLARATION = {
@@ -527,10 +575,12 @@ async function askGemini({
     }
   }
 
+  const cleanText = sanitizeNaturalWhatsAppText(textContent);
+
   return {
     type: 'text',
-    text: textContent || 'Maaf, saya tidak bisa menghasilkan jawaban untuk pesan tersebut.',
+    text: cleanText || 'Maaf, belum bisa balas pesan barusan. Coba kirim ulang ya.',
   };
 }
 
-export { askGemini };
+export { askGemini, sanitizeNaturalWhatsAppText };

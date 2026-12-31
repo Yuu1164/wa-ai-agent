@@ -254,29 +254,29 @@ function formatNotesList(notes, senderName = '', query = '') {
 
   if (!Array.isArray(notes) || notes.length === 0) {
     if (cleanQuery) {
-      return `Tidak ditemukan catatanmu yang cocok dengan kata kunci *"${cleanQuery}"*.`;
+      return `Tidak ditemukan catatanmu yang cocok dengan kata kunci "${cleanQuery}".`;
     }
     return (
-      'Kamu belum memiliki catatan tersimpan.\n\n' +
-      '_Cara buat catatan:_\n' +
-      '• Ketik `/catat <isi catatan>` atau `/catatan tambah <isi>`, *atau*\n' +
-      '• Langsung chat AI: _"mau buat catatan: jadwal meeting besok jam 10"_'
+      'Kamu belum punya catatan tersimpan.\n\n' +
+      'Cara buat catatan:\n' +
+      '- Ketik /catat <isi catatan> atau /catatan tambah <isi>\n' +
+      '- Atau langsung chat: mau buat catatan: jadwal meeting besok jam 10'
     );
   }
 
   const headerName = cleanName ? ` (${cleanName})` : '';
-  const headerFilter = cleanQuery ? ` — Pencarian: "${cleanQuery}"` : '';
-  const lines = [`*Catatan Pribadi${headerName}${headerFilter}*\n`];
+  const headerFilter = cleanQuery ? ` - Pencarian: "${cleanQuery}"` : '';
+  const lines = [`Catatan Pribadi${headerName}${headerFilter}\n`];
 
   for (const note of notes) {
-    const titlePart = note.title ? ` *${note.title}* —` : '';
+    const titlePart = note.title ? ` ${note.title} -` : '';
     const datePart = formatNoteDateWib(note.updated_at || note.created_at);
-    const timeSuffix = datePart ? `\n  _${datePart} WIB_` : '';
-    lines.push(`*#${note.note_number}*${titlePart} ${note.content}${timeSuffix}`);
+    const timeSuffix = datePart ? `\n  ${datePart} WIB` : '';
+    lines.push(`#${note.note_number}${titlePart} ${note.content}${timeSuffix}`);
   }
 
   lines.push(
-    '\n_Kelola:_ `/catat <isi>` • `/catatan edit <no> <isi baru>` • `/catatan hapus <no>`'
+    '\nKelola: /catat <isi> | /catatan edit <no> <isi baru> | /catatan hapus <no>'
   );
 
   return lines.join('\n');

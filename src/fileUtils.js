@@ -183,7 +183,7 @@ function buildRenamedFileName(rawNewName, originalExt = '', originalFileName = '
 
   if (!sanitized) {
     throw new ConversionError(
-      'Sebutkan nama file baru yang diinginkan (misal `/rename pembayaran` atau _"ubah nama file ini jadi kipas"_).'
+      'Sebutkan nama file baru yang diinginkan (misal /rename pembayaran atau ubah nama file ini jadi kipas).'
     );
   }
 
@@ -220,7 +220,7 @@ function buildRenamedFileName(rawNewName, originalExt = '', originalFileName = '
   const cleanBase = sanitized.replace(extRegex, '').replace(/[.\s]+$/g, '').trim();
   if (!cleanBase) {
     throw new ConversionError(
-      'Nama file baru tidak boleh kosong. Contoh: `/rename pembayaran` atau `/rename kipas`.'
+      'Nama file baru tidak boleh kosong. Contoh: /rename pembayaran atau /rename kipas.'
     );
   }
 
@@ -232,17 +232,17 @@ function buildRenamedFileName(rawNewName, originalExt = '', originalFileName = '
  */
 function getSupportedFormatsSummary() {
   return (
-    '*Daftar Kategori File Converter*\n\n' +
-    '• *Dokumen & E-Book:* `.txt`, `.md`, `.html`, `.rtf`, `.docx`, `.odt`, `.pdf`, `.epub` -> `.txt/.md/.html/.rtf/.docx/.pdf` (`pdf` juga bisa ke `.png/.jpg/.webp`)\n' +
-    '• *Spreadsheet:* `.xlsx`, `.xls`, `.ods`, `.csv`, `.tsv`, `.numbers` -> `.xlsx/.xls/.ods/.csv/.tsv/.json/.html/.txt/.pdf`\n' +
-    '• *Presentasi:* `.pptx`, `.odp` -> `.txt/.md/.html/.pdf` (dan `.txt/.md/.html` -> `.pptx`)\n' +
-    '• *Gambar:* `.jpg`, `.png`, `.gif`, `.webp`, `.bmp`, `.tiff`, `.heic`, `.svg`, `.ico` -> `.jpg/.png/.gif/.webp/.bmp/.tiff/.ico/.pdf`\n' +
-    '• *Audio:* `.mp3`, `.aac`, `.ogg`, `.wma`, `.m4a`, `.wav`, `.flac`, `.alac`, `.aiff`, `.amr`\n' +
-    '• *Video:* `.mp4`, `.mkv`, `.mov`, `.avi`, `.wmv`, `.webm`, `.flv`, `.3gp`, `.mpeg` (juga bisa ekstrak ke audio & `.gif/.webp`)\n' +
-    '• *Data & Kode:* `.json`, `.yaml`, `.yml`, `.xml`, `.ini`, `.cfg`, `.env` & `.py/.js/.ts/.html/.css/.sql/.c/.cpp/.go/.rs` -> `.txt/.md/.html/.pdf`\n' +
-    '• *Arsip:* `.zip`, `.tar`, `.gz`, `.tar.gz`, `.7z`, `.bz2` (juga bisa ekstrak `.rar/.iso`)\n' +
-    '• *Database, 3D & Font:* `.db/.sqlite` -> `.sql/.json/.csv/.xlsx/.txt` | `.obj <-> .stl` | `.ttf/.otf/.woff/.woff2`\n\n' +
-    '_Contoh pakai:_ kirim/reply file lalu ketik `/convert pdf` atau chat biasa _"ubah file ini jadi mp3"_.'
+    'Daftar Kategori File Converter:\n\n' +
+    '- Dokumen & E-Book: .txt, .md, .html, .rtf, .docx, .odt, .pdf, .epub -> .txt/.md/.html/.rtf/.docx/.pdf (pdf juga bisa ke .png/.jpg/.webp)\n' +
+    '- Spreadsheet: .xlsx, .xls, .ods, .csv, .tsv, .numbers -> .xlsx/.xls/.ods/.csv/.tsv/.json/.html/.txt/.pdf\n' +
+    '- Presentasi: .pptx, .odp -> .txt/.md/.html/.pdf (dan .txt/.md/.html -> .pptx)\n' +
+    '- Gambar: .jpg, .png, .gif, .webp, .bmp, .tiff, .heic, .svg, .ico -> .jpg/.png/.gif/.webp/.bmp/.tiff/.ico/.pdf\n' +
+    '- Audio: .mp3, .aac, .ogg, .wma, .m4a, .wav, .flac, .alac, .aiff, .amr\n' +
+    '- Video: .mp4, .mkv, .mov, .avi, .wmv, .webm, .flv, .3gp, .mpeg (juga bisa ekstrak ke audio & .gif/.webp)\n' +
+    '- Data & Kode: .json, .yaml, .yml, .xml, .ini, .cfg, .env & .py/.js/.ts/.html/.css/.sql/.c/.cpp/.go/.rs -> .txt/.md/.html/.pdf\n' +
+    '- Arsip: .zip, .tar, .gz, .tar.gz, .7z, .bz2 (juga bisa ekstrak .rar/.iso)\n' +
+    '- Database, 3D & Font: .db/.sqlite -> .sql/.json/.csv/.xlsx/.txt | .obj <-> .stl | .ttf/.otf/.woff/.woff2\n\n' +
+    'Contoh pakai: kirim/reply file lalu ketik /convert pdf atau langsung minta ubah file ini jadi mp3.'
   );
 }
 

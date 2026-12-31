@@ -47,7 +47,7 @@ async function enhanceAndUpscaleImage(
   const src = normalizeExt(sourceExt) || 'png';
   if (!RASTER_INPUT_EXTS.has(src)) {
     throw new ConversionError(
-      `Enhance/Upscale hanya mendukung gambar raster (.jpg, .png, .webp, .bmp, .tiff, .heic). Format *.${src}* bukan gambar yang dapat di-upscale.`
+      `Enhance/Upscale hanya mendukung gambar raster (.jpg, .png, .webp, .bmp, .tiff, .heic). Format .${src} bukan gambar yang dapat di-upscale.`
     );
   }
 

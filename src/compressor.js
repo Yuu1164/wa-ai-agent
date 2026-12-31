@@ -401,7 +401,7 @@ async function compressOfficeContainerBuffer(inputBuffer, src, level) {
   try {
     inZip = new AdmZip(inputBuffer);
   } catch {
-    throw new ConversionError(`File *.${src}* tidak valid atau terenkripsi sehingga tidak dapat dikompres.`);
+    throw new ConversionError(`File .${src} tidak valid atau terenkripsi sehingga tidak dapat dikompres.`);
   }
 
   const outZip = new AdmZip();
@@ -480,7 +480,7 @@ async function compressFileBuffer(
     res = await compressOfficeContainerBuffer(inputBuffer, src, resolvedLevel);
   } else if (['zip', 'tar.gz', 'gz', '7z', 'bz2', 'rar'].includes(src)) {
     throw new ConversionError(
-      `File *.${src}* sudah berbentuk arsip terkompresi. Gunakan \`/extract\` jika ingin membongkarnya ke folder.`
+      `File .${src} sudah berbentuk arsip terkompresi. Gunakan /extract jika ingin membongkarnya ke folder.`
     );
   } else {
     // File teks/kode/data/umum lainnya dipaketkan menjadi arsip .zip dengan kompresi DEFLATE
@@ -501,7 +501,7 @@ async function compressFileBuffer(
   const origKb = (origSize / 1024).toFixed(1);
   const compKb = (compSize / 1024).toFixed(1);
   const summary = res.alreadyOptimal
-    ? `File *.${src}* sudah optimal (${compKb} KB), dikirim versi terbaik agar kualitas tidak rusak.`
+    ? `File .${src} sudah optimal (${compKb} KB), dikirim versi terbaik agar kualitas tidak rusak.`
     : `Berhasil dikompres (${resolvedLevel}): ${origKb} KB -> ${compKb} KB (hemat ${savedPercent}%)`;
 
   return {

@@ -1874,7 +1874,7 @@ async function convertFileBuffer(inputBuffer, { sourceExt, targetExt, baseName =
     throw new ConversionError('Format file sumber tidak dapat dikenali. Pastikan file memiliki ekstensi.');
   }
   if (!dst) {
-    throw new ConversionError('Sebutkan format tujuan yang diinginkan (misal `/convert pdf` atau `/convert mp3`).');
+    throw new ConversionError('Sebutkan format tujuan yang diinginkan (misal /convert pdf atau /convert mp3).');
   }
   if (src === dst) {
     throw new ConversionError(`Format sumber dan tujuan sudah sama (.${src}).`);
@@ -1886,7 +1886,7 @@ async function convertFileBuffer(inputBuffer, { sourceExt, targetExt, baseName =
   }
 
   if (!profile.supported) {
-    throw new ConversionError(`File *.${src}* tidak dapat dikonversi: ${profile.note}`);
+    throw new ConversionError(`File .${src} tidak dapat dikonversi: ${profile.note}`);
   }
 
   const safeTargets = profile.targets.filter((t) => t !== src);
@@ -1895,9 +1895,9 @@ async function convertFileBuffer(inputBuffer, { sourceExt, targetExt, baseName =
     const dstLabel = targetProfile ? (CATEGORY_LABELS[targetProfile.category] || `.${dst}`) : `.${dst}`;
     const srcLabel = CATEGORY_LABELS[profile.category] || `.${src}`;
     throw new ConversionError(
-      `Konversi tidak logis atau tidak didukung: *.${src}* (${srcLabel}) tidak dapat diubah menjadi *.${dst}* (${dstLabel}).\n\n` +
-        `Format tujuan yang valid untuk *.${src}*:\n` +
-        safeTargets.map((t) => `\`.${t}\``).join(', ')
+      `Konversi tidak logis atau tidak didukung: .${src} (${srcLabel}) tidak dapat diubah menjadi .${dst} (${dstLabel}).\n\n` +
+        `Format tujuan yang valid untuk .${src}:\n` +
+        safeTargets.map((t) => `.${t}`).join(', ')
     );
   }
 

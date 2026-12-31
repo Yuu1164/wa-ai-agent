@@ -885,8 +885,8 @@ async function handleStickerCommand(
       {
         text:
           'Cara pakai pembuat stiker:\n' +
-          '1. Kirim atau *reply* gambar/GIF/video (maks 60 detik) dengan `/sticker`, `/stikersuara`, atau `/stikersuara 0-30`, *atau*\n' +
-          '2. Langsung chat AI sambil kirim/reply video, misal: _"buatin stiker bersuara maksimal 30 detik"_ (durasi visual & suara sinkron hingga 30 detik).',
+          '1. Kirim atau reply gambar/GIF/video (maks 60 detik) pakai /sticker, /stikersuara, atau /stikersuara 0-30\n' +
+          '2. Atau langsung chat sambil kirim/reply video, misal: buatin stiker bersuara maksimal 30 detik (visual dan suara sinkron sampai 30 detik).',
       },
       { quoted: msg }
     );
@@ -947,7 +947,7 @@ async function handleStickerCommand(
       return { sent: false, hasSound: false };
     }
 
-    // Konversi menjadi stiker WebP (+ audio Ogg Opus hingga 30 detik jika stiker bersuara)
+    // Konversi menjadi stiker WebP (+ audio stereo Ogg Opus hingga 30 detik jika stiker bersuara)
     const { createWhatsAppSticker } = await loadStickerModule();
     const {
       stickerBuffer,
@@ -958,6 +958,8 @@ async function handleStickerCommand(
       width: stickerWidth,
       fps: stickerFps,
       quality: stickerQuality,
+      soundFormat,
+      soundPeakDb,
     } = await createWhatsAppSticker(mediaBuffer, {
       isAnimated: mediaInfo.isAnimated,
       inputExt: mediaInfo.inputExt,
@@ -975,8 +977,11 @@ async function handleStickerCommand(
 
     await sock.sendMessage(chatJid, stickerPayload, { quoted: msg });
     const qualityTag = isAnimated && stickerWidth ? `${stickerWidth}px@${stickerFps}fps q${stickerQuality}` : 'static';
+    const soundTag = soundBuffer
+      ? `${soundBuffer.length}B (${soundFormat || 'ogg'}, peak=${soundPeakDb !== null && soundPeakDb !== undefined ? `${soundPeakDb}dB` : 'n/a'})`
+      : '0B';
     console.log(
-      `[STICKER] Terkirim | visual=${visualSec}s | audio=${audioSec}s | ${qualityTag} | webp=${stickerBuffer.length}B | sound=${soundBuffer ? soundBuffer.length : 0}B`
+      `[STICKER] Terkirim | visual=${visualSec}s | audio=${audioSec}s | ${qualityTag} | webp=${stickerBuffer.length}B | sound=${soundTag}`
     );
 
     if (explicitSoundRequest && !soundBuffer) {
@@ -1004,9 +1009,9 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
       chatJid,
       {
         text:
-          'Cara pakai *File Converter*:\n' +
-          '1. Kirim atau *reply* file/dokumen/media dengan `/convert <format>` (misal `/convert pdf` atau `/convert mp3`), *atau*\n' +
-          '2. Chat biasa ke AI sambil kirim/reply file, misal _"ubah file ini jadi pdf"_.\n\n' +
+          'Cara pakai File Converter:\n' +
+          '1. Kirim atau reply file/media dengan /convert <format> (misal /convert pdf atau /convert mp3)\n' +
+          '2. Atau langsung chat sambil kirim/reply file, misal: ubah file ini jadi pdf\n\n' +
           getSupportedFormatsSummary(),
       },
       { quoted: msg }
@@ -1019,8 +1024,8 @@ async function handleConvertCommand(sock, msg, mediaTarget, chatJid, targetForma
       chatJid,
       {
         text:
-          'Sebutkan format tujuannya ya, misalnya `/convert pdf`, `/convert mp3`, `/convert xlsx`, atau `/convert zip`.\n\n' +
-          'Ketik `/formats` untuk melihat daftar format yang didukung.',
+          'Sebutkan format tujuannya ya, misalnya /convert pdf, /convert mp3, /convert xlsx, atau /convert zip.\n\n' +
+          'Ketik /formats untuk melihat daftar format yang didukung.',
       },
       { quoted: msg }
     );
@@ -1102,9 +1107,9 @@ async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) 
       chatJid,
       {
         text:
-          'Cara pakai *Ganti Nama File* (format tetap sama):\n' +
-          '1. Kirim atau *reply* file apa saja dengan `/rename <nama baru>` (misal `/rename pembayaran` atau `/rename kipas.pdf`), *atau*\n' +
-          '2. Chat biasa ke AI sambil kirim/reply file: _"ubah nama file ini jadi pembayaran.zip"_.',
+          'Cara pakai Ganti Nama File (format tetap sama):\n' +
+          '1. Kirim atau reply file apa saja dengan /rename <nama baru> (misal /rename pembayaran atau /rename kipas.pdf)\n' +
+          '2. Atau langsung chat sambil kirim/reply file: ubah nama file ini jadi pembayaran.zip.',
       },
       { quoted: msg }
     );
@@ -1116,7 +1121,7 @@ async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) 
     await sock.sendMessage(
       chatJid,
       {
-        text: 'Sebutkan nama file barunya ya, misalnya `/rename pembayaran` atau `/rename kipas`. Format file asli tidak akan berubah.',
+        text: 'Sebutkan nama file barunya ya, misalnya /rename pembayaran atau /rename kipas. Format file asli tidak akan berubah.',
       },
       { quoted: msg }
     );
@@ -1149,8 +1154,8 @@ async function handleRenameCommand(sock, msg, mediaTarget, chatJid, rawNewName) 
     const origExt = normalizeExt(mediaInfo.ext || mediaInfo.inputExt);
     const newFileName = buildRenamedFileName(trimmedNewName, origExt, mediaInfo.fileName);
     const mimetype = mediaInfo.mimetype || MIME_MAP[origExt] || 'application/octet-stream';
-    const formatNote = origExt ? ` (format *.${origExt}* tetap sama)` : '';
-    const summary = `Berhasil mengubah nama file: *${mediaInfo.fileName}* -> *${newFileName}*${formatNote}`;
+    const formatNote = origExt ? ` (format .${origExt} tetap sama)` : '';
+    const summary = `Berhasil mengubah nama file: ${mediaInfo.fileName} -> ${newFileName}${formatNote}`;
 
     await sock.sendMessage(
       chatJid,
@@ -1185,7 +1190,7 @@ async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
       chatJid,
       {
         text:
-          'Kirim atau *reply* file arsip (`.zip`, `.tar`, `.gz`, `.tar.gz`, `.7z`, `.rar`) dengan `/extract` atau `/unzip`, atau chat biasa _"ekstrak file zip ini"_.',
+          'Kirim atau reply file arsip (.zip, .tar, .gz, .tar.gz, .7z, .rar) dengan /extract atau /unzip, atau langsung minta ekstrak file zip ini.',
       },
       { quoted: msg }
     );
@@ -1197,7 +1202,7 @@ async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
     await sock.sendMessage(
       chatJid,
       {
-        text: `File *${mediaInfo.fileName}* bukan file arsip yang didukung (.zip, .tar, .gz, .tar.gz, .7z, .rar).`,
+        text: `File ${mediaInfo.fileName} bukan file arsip yang didukung (.zip, .tar, .gz, .tar.gz, .7z, .rar).`,
       },
       { quoted: msg }
     );
@@ -1239,13 +1244,13 @@ async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
     if (extracted.truncatedCount > 0) {
       extraNotes.push(`${extracted.truncatedCount} file tambahan tidak dikirim karena batas 15 file per pesan`);
     }
-    const extraLine = extraNotes.length > 0 ? `\n\n_Catatan: ${extraNotes.join('; ')}._` : '';
+    const extraLine = extraNotes.length > 0 ? `\n\nCatatan: ${extraNotes.join('; ')}.` : '';
 
     await sock.sendMessage(
       chatJid,
       {
         text:
-          `*Berhasil diekstrak ke folder:* \`${extracted.folderName}/\` (${extracted.totalFiles} file)\n\n` +
+          `Berhasil diekstrak ke folder ${extracted.folderName}/ (${extracted.totalFiles} file)\n\n` +
           `${extracted.treeText}${extraLine}`,
       },
       { quoted: msg }
@@ -1257,7 +1262,7 @@ async function handleExtractCommand(sock, msg, mediaTarget, chatJid) {
         document: item.buffer,
         fileName: item.fileName,
         mimetype: item.mimetype,
-        caption: `📂 ${item.folderRelativePath}`,
+        caption: item.folderRelativePath,
       });
       if (i + 1 < extracted.files.length) {
         await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1297,9 +1302,9 @@ async function handleCompressCommand(
       chatJid,
       {
         text:
-          'Cara pakai *Kompres File/Media*:\n' +
-          '1. Kirim atau *reply* gambar, video, audio, PDF, DOCX/XLSX/PPTX, atau file umum lalu ketik `/compress` (opsional: `ringan`/`sedang`/`ekstrem` atau `200kb`/`2mb`), *atau*\n' +
-          '2. Langsung chat AI: _"kompres video ini agar lebih ringan"_ atau _"kompres foto ini jadi 200kb"_.',
+          'Cara pakai Kompres File/Media:\n' +
+          '1. Kirim atau reply gambar, video, audio, PDF, atau dokumen pakai /compress (opsional: ringan/sedang/ekstrem atau 200kb/2mb)\n' +
+          '2. Atau langsung chat: kompres video ini biar lebih ringan / kompres foto ini jadi 200kb.',
       },
       { quoted: msg }
     );
@@ -1379,10 +1384,10 @@ async function handleUpscaleCommand(
       chatJid,
       {
         text:
-          'Cara pakai *Enhance Image Upscaler*:\n' +
-          '1. Kirim atau *reply* gambar/foto dengan `/upscale` (`2x`, `3x`, `4x` + opsional mode `foto`/`anime`/`tajam`), *atau*\n' +
-          '2. Chat biasa ke AI sambil kirim/reply foto, misal _"upscale 4x foto ini jadi HD"_.\n\n' +
-          '_Hasil dikirim sebagai Dokumen agar WhatsApp tidak mengompres ulang ketajaman HD-nya._',
+          'Cara pakai Enhance Upscaler:\n' +
+          '1. Kirim atau reply gambar/foto pakai /upscale (2x, 3x, 4x + opsional mode foto/anime/tajam)\n' +
+          '2. Atau langsung chat sambil kirim/reply foto, misal: upscale 4x foto ini jadi HD.\n\n' +
+          'Hasil dikirim sebagai dokumen agar ketajaman HD-nya tidak dikompres WhatsApp.',
       },
       { quoted: msg }
     );
@@ -1483,13 +1488,13 @@ async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, n
         title: activeCmd.title || '',
         content: activeCmd.content,
       });
-      const titleTag = saved.title ? ` *${saved.title}* —` : '';
+      const titleTag = saved.title ? ` ${saved.title} -` : '';
       await sock.sendMessage(
         chatJid,
         {
           text:
-            `Catatan pribadimu tersimpan (*#${saved.noteNumber}*):${titleTag} ${saved.content}\n\n` +
-            `_Ketik \`catatan\` atau \`/catatan\` kapan saja untuk melihat seluruh catatanmu._`,
+            `Catatan tersimpan (#${saved.noteNumber}):${titleTag} ${saved.content}\n\n` +
+            'Ketik catatan atau /catatan kalau mau lihat semua catatanmu.',
         },
         { quoted: msg }
       );
@@ -1504,14 +1509,14 @@ async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, n
       if (!updated) {
         await sock.sendMessage(
           chatJid,
-          { text: `Catatan *#${activeCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
+          { text: `Catatan #${activeCmd.noteNumber} tidak ditemukan.` },
           { quoted: msg }
         );
         return;
       }
       await sock.sendMessage(
         chatJid,
-        { text: `Catatan *#${updated.noteNumber}* diperbarui: ${updated.content}` },
+        { text: `Catatan #${updated.noteNumber} diperbarui: ${updated.content}` },
         { quoted: msg }
       );
       return;
@@ -1522,14 +1527,14 @@ async function handleNoteCommand(sock, msg, chatJid, senderUserId, senderName, n
       if (!deleted) {
         await sock.sendMessage(
           chatJid,
-          { text: `Catatan *#${activeCmd.noteNumber}* tidak ditemukan pada daftar catatanmu.` },
+          { text: `Catatan #${activeCmd.noteNumber} tidak ditemukan.` },
           { quoted: msg }
         );
         return;
       }
       await sock.sendMessage(
         chatJid,
-        { text: `Catatan *#${deleted.noteNumber}* ("${deleted.content}") berhasil dihapus.` },
+        { text: `Catatan #${deleted.noteNumber} ("${deleted.content}") dihapus.` },
         { quoted: msg }
       );
       return;
@@ -1902,18 +1907,16 @@ async function startWhatsAppBot() {
             chatJid,
             {
               text:
-                '*Menu BotPromeks AI*\n\n' +
-                '• *Chat AI (DM):* Langsung kirim pesan (khusus Owner)\n' +
-                '• *Chat AI (Grup):* Pakai `/ai <pertanyaan>`, tag `@BotPromeks`, ketik `@bot`, atau *reply* pesan bot\n' +
-                '• *Baca Rantai Reply:* *Reply* pesan apa saja (termasuk reply berantai berlapis) agar AI selalu menyambung konteks\n' +
-                '• *Catatan Pribadi:* Ketik `catatan`, `/catatan`, `/catat <isi>`, `/catatan edit <no> <isi>`, `/catatan hapus <no>`, atau chat biasa _"mau buat catatan: ..."_\n' +
-                '• *Stiker & Stiker Bersuara:* Kirim/reply gambar, GIF, atau video (maks 60 detik) dengan `/sticker`, `/stikersuara 0-30`, atau chat biasa ke AI (sinkron hingga 30 detik)\n' +
-                '• *File Converter:* Kirim/reply file lalu ketik `/convert <format>` (nama file asli dipertahankan) atau chat biasa ke AI (`/formats` untuk daftar lengkap)\n' +
-                '• *Ganti Nama File:* Kirim/reply file apa saja dengan `/rename <nama baru>` (atau chat AI _"ubah nama jadi pembayaran"_) tanpa mengubah format file\n' +
-                '• *Ekstrak Arsip:* Kirim/reply `.zip`/`.tar`/`.gz`/`.tar.gz`/`.7z`/`.rar` dengan `/extract` (atau chat AI) -> dibuka ke folder sesuai nama arsip\n' +
-                '• *Kompres Ukuran File:* Kirim/reply gambar, video, audio, PDF, DOCX/XLSX/PPTX lalu ketik `/compress` (bisa tambah `ringan`/`ekstrem` atau `200kb`/`2mb`)\n' +
-                '• *Enhance / Upscale HD:* Kirim/reply foto dengan `/upscale` (`2x`/`3x`/`4x` + `foto`/`anime`/`tajam`) atau chat AI\n' +
-                '• *Hapus Memori Chat:* Ketik `/reset` (atau `/ai reset` di grup)',
+                'Fitur yang tersedia:\n' +
+                '- Chat dan baca konteks reply (DM khusus Owner; di grup pakai /ai, tag bot, atau reply pesan bot)\n' +
+                '- Catatan pribadi (terpisah per user): catatan, /catat <isi>, /catatan edit <no> <isi>, /catatan hapus <no>\n' +
+                '- Stiker dan stiker bersuara (foto, GIF, video maks 30 detik): /sticker, /stikersuara 0-30, atau chat langsung\n' +
+                '- Ubah format file: /convert <format> atau chat langsung (/formats untuk daftar format)\n' +
+                '- Ganti nama file tanpa ubah format: /rename <nama baru>\n' +
+                '- Ekstrak arsip (zip, tar, gz, 7z, rar): /extract\n' +
+                '- Kompres ukuran file/media: /compress (ringan/sedang/ekstrem atau 200kb/2mb)\n' +
+                '- Upscale / perjelas foto (2x-4x): /upscale\n' +
+                '- Reset memori obrolan: /reset',
             },
             { quoted: msg }
           );
@@ -1952,7 +1955,7 @@ async function startWhatsAppBot() {
           if (!promptText) {
             await sock.sendMessage(
               chatJid,
-              { text: 'Halo! Ketik `/ai <pertanyaan>` atau tag `@BotPromeks <pertanyaan>` ya.' },
+              { text: 'Ada yang bisa dibantu? Ketik /ai <pertanyaan> atau tag saya ya.' },
               { quoted: msg }
             );
             continue;
@@ -1979,7 +1982,7 @@ async function startWhatsAppBot() {
           await clearChatMemory(chatJid);
           await sock.sendMessage(
             chatJid,
-            { text: 'Memori percakapan untuk obrolan ini sudah dibersihkan. Yuk mulai topik baru!' },
+            { text: 'Memori obrolan ini sudah dibersihkan.' },
             { quoted: msg }
           );
           continue;
@@ -2161,7 +2164,7 @@ async function startWhatsAppBot() {
           }
         } else {
           const replyText =
-            aiResult.text || 'Maaf, saya tidak bisa menghasilkan jawaban untuk pesan tersebut.';
+            aiResult.text || 'Maaf, belum bisa balas pesan barusan. Coba kirim ulang ya.';
 
           await saveMessage(chatJid, senderName, 'user', userTurnForMemory);
           await saveMessage(chatJid, 'AI Bot', 'model', replyText);
@@ -2191,7 +2194,7 @@ async function startWhatsAppBot() {
           await sock
             .sendMessage(
               chatJid,
-              { text: 'Maaf, terjadi kendala saat memproses permintaanmu. Coba kirim ulang sebentar lagi ya.' },
+              { text: 'Maaf, barusan ada kendala saat memproses pesanmu. Coba kirim ulang sebentar lagi ya.' },
               { quoted: msg }
             )
             .catch(() => {});
