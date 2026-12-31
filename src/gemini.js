@@ -20,11 +20,13 @@ const SYSTEM_PROMPT = [
   '- ekstrak isi arsip (zip, tar, gz, 7z, rar)',
   '- kompres ukuran file (foto, video, audio, pdf, dokumen)',
   '- perjelas atau perbesar resolusi foto 2x sampai 4x',
+  '- cari gambar atau meme asli di internet sesuai detail yang diminta, lalu kirim sebagai foto, stiker, atau ubah ke format file lain (png, jpg, pdf, dll)',
   'Jika berada di grup, perhatikan nama pengirim di awal pesan [Nama]: agar kamu tahu siapa yang sedang bicara.',
   'Jika ada lampiran catatan pribadi pengguna di bagian bawah instruksi ini, gunakan seperlunya saat relevan. Jangan pernah mengakses, menebak, atau membagikan catatan milik orang lain.',
   'Jika pengguna me-reply pesan atau rangkaian pesan ([Pesan yang Di-reply pengguna] atau [Konteks Rantai Reply]), baca urutannya dari paling awal (#1) sampai terbaru agar nyambung dengan konteksnya.',
   'Aturan pemanggilan tool:',
-  '- Setiap memanggil tool pemrosesan media atau file (create_sticker, convert_file, rename_file, extract_archive, compress_file, upscale_image), WAJIB isi parameter waiting_reply dengan 1 kalimat pendek yang natural, santai, dan bervariasi sesuai kondisi/permintaan pengguna untuk bilang tunggu sebentar sebelum proses dijalankan (jangan memakai kalimat template tetap yang selalu sama).',
+  '- Setiap memanggil tool pemrosesan media atau file (create_sticker, convert_file, rename_file, extract_archive, compress_file, upscale_image, search_image), WAJIB isi parameter waiting_reply dengan 1 kalimat pendek yang natural, santai, dan bervariasi sesuai kondisi/permintaan pengguna untuk bilang tunggu sebentar sebelum proses dijalankan (jangan memakai kalimat template tetap yang selalu sama).',
+  '- Jika pengguna minta dicarikan gambar, foto, atau meme asli yang sudah ada di internet sesuai detail/deskripsinya (bukan AI generate dan bukan mengolah file yang dilampirkan), panggil tool search_image dengan search_query yang tepat, visual_detail sesuai deskripsi pengguna, dan output_format sesuai permintaan (image, sticker, png, jpg, webp, pdf, atau hd).',
   '- Jika pengguna ingin mencatat sesuatu (misal "mau buat catatan: ...", "catat ...", "simpan catatan ..."), panggil tool save_note. Jika pengguna baru bilang "mau buat catatan" tanpa isi, tanya dulu isi yang mau dicatat.',
   '- Jika pengguna menulis "catatan", "lihat catatan", "kirim catatan saya", atau mencari catatannya, panggil list_notes (atau langsung jawab dari daftar catatannya kalau dia bertanya soal isi tertentu). Untuk mengubah atau menghapus catatan bernomor tertentu, panggil update_note atau delete_note.',
   '- Jika pengguna mengirim atau me-reply media (gambar, GIF, atau video) dan minta dibuatkan stiker (biasa atau bersuara), panggil create_sticker dan jangan bilang tidak bisa memproses media. Jika ada info waktu mulai atau rentang potongan (misal "dari detik ke-15", "detik 0-30", "maksimal", "ambil 0:20 sampai 0:26"), isi start_seconds dan duration_seconds.',
@@ -287,6 +289,38 @@ const UPSCALE_IMAGE_DECLARATION = {
   },
 };
 
+const SEARCH_IMAGE_DECLARATION = {
+  name: 'search_image',
+  description:
+    'Mencari gambar atau meme asli yang sudah ada di internet (bukan AI generate) sesuai deskripsi/detail dari pengguna, lalu mengirimkannya dalam format yang diminta pengguna (gambar biasa, stiker WhatsApp, file PNG/JPG/WebP/PDF/ICO/GIF/BMP/TIFF, atau HD upscale). Panggil tool ini HANYA jika pengguna meminta mencarikan gambar/meme dari internet (BUKAN jika pengguna melampirkan/me-reply media sendiri untuk diolah).',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      search_query: {
+        type: 'STRING',
+        description:
+          'Kata kunci pencarian Google Images yang ringkas, tepat, dan akurat berdasarkan detail pengguna (misal "meme tertawa tapi terluka", "meme kucing nangis jempol", "logo garuda pancasila png").',
+      },
+      visual_detail: {
+        type: 'STRING',
+        description:
+          'Ringkasan detail visual yang diminta pengguna agar gambar hasil pencarian yang dipilih benar-benar sesuai (ekspresi, objek, teks meme, warna, gaya).',
+      },
+      output_format: {
+        type: 'STRING',
+        description:
+          'Format output yang diinginkan pengguna: "image" (default, kirim foto/gambar biasa), "sticker" (jadikan stiker WhatsApp), "png", "jpg", "webp", "pdf", "ico", "gif", "bmp", "tiff", atau "hd" (perjelas/upscale 2x).',
+      },
+      output_name: {
+        type: 'STRING',
+        description: 'Nama file output tanpa ekstensi jika pengguna menyebut nama file tertentu (opsional).',
+      },
+      waiting_reply: WAITING_REPLY_PROPERTY,
+    },
+    required: ['search_query', 'visual_detail', 'waiting_reply'],
+  },
+};
+
 /**
  * Menyusun label konteks media ringkas agar AI tahu jenis media/file yang sedang dilampirkan/di-reply.
  */
@@ -503,6 +537,19 @@ function parseGeminiToolCall(functionCall, textContent) {
         waitingReply,
         text: textContent,
       };
+    case 'search_image':
+      return {
+        type: 'tool_call',
+        toolName: 'search_image',
+        args: {
+          search_query: String(rawArgs.search_query || '').trim(),
+          visual_detail: String(rawArgs.visual_detail || '').trim(),
+          output_format: String(rawArgs.output_format || 'image').trim().toLowerCase(),
+          output_name: String(rawArgs.output_name || '').trim(),
+        },
+        waitingReply,
+        text: textContent,
+      };
     default:
       return null;
   }
@@ -625,6 +672,7 @@ async function askGemini({
     LIST_NOTES_DECLARATION,
     UPDATE_NOTE_DECLARATION,
     DELETE_NOTE_DECLARATION,
+    SEARCH_IMAGE_DECLARATION,
   ];
 
   if (mediaContext) {
